@@ -1919,7 +1919,52 @@ def fetch_available_models(
                     "description": str(item[2] or "").strip(),
                     "mode_category": cat_enum,
                 })
+            levels_by_title = _parse_model_thinking_levels(data)
+            for model in models:
+                levels = levels_by_title.get(model["title"].lower())
+                if levels:
+                    model["thinking_levels"] = levels
     return models
+
+
+# requestedThinkingLevel protobuf numbers (see EFFORT_SPECS) -> effort IDs.
+_THINKING_LEVEL_NUM_TO_ID: dict[int, str] = {1: "low", 4: "medium", 2: "high", 3: "xhigh"}
+
+
+def _parse_model_thinking_levels(data: list[Any]) -> dict[str, list[dict[str, str]]]:
+    """Thinking levels the Gemini model picker offers per model (otAQ7b item[24] model policy).
+
+    Each policy entry is [header, levels, ...]: header[4] is the model title and each level is
+    [protobuf number, label, description, ...]. Models without a picker (Auto) have no levels.
+    """
+    policy = data[24] if len(data) > 24 else None
+    entries = policy[1] if isinstance(policy, list) and len(policy) > 1 else None
+    if not isinstance(entries, list):
+        return {}
+    result: dict[str, list[dict[str, str]]] = {}
+    for entry in entries:
+        if not (isinstance(entry, list) and len(entry) > 1 and isinstance(entry[0], list)):
+            continue
+        header = entry[0]
+        title = str(header[4] or "").strip() if len(header) > 4 else ""
+        if not title or not isinstance(entry[1], list):
+            continue
+        levels: list[dict[str, str]] = []
+        for level in entry[1]:
+            if not (isinstance(level, list) and len(level) > 1 and isinstance(level[0], int)):
+                continue
+            level_id = _THINKING_LEVEL_NUM_TO_ID.get(level[0])
+            label = str(level[1] or "").strip()
+            if not level_id or not label:
+                continue
+            record = {"id": level_id, "label": label}
+            description = str(level[2] or "").strip() if len(level) > 2 else ""
+            if description:
+                record["description"] = description
+            levels.append(record)
+        if levels:
+            result[title.lower()] = levels
+    return result
 
 
 def find_model_record(
@@ -2333,6 +2378,10 @@ def perform_sync(
         rpc_prefix=rpc_prefix,
         source_path=eff_page_path,
     )
+
+    if not available_models and isinstance(prev.get("available_models"), list):
+        # A failed otAQ7b read (rate limit, google.com/sorry) must not wipe the account's models.
+        available_models = prev["available_models"]
 
     state: dict[str, Any] = {
         "synced_at": time.strftime("%Y-%m-%d %H:%M:%S"),

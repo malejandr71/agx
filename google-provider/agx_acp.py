@@ -99,13 +99,13 @@ FALLBACK_MODELS: tuple[tuple[str, str], ...] = (
 
 # Per-model real Gemini Thinking Level options (aligned with Gemini 4 & BG3 THINKING_LEVEL enum).
 MODEL_THOUGHT_LEVELS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
+    # Gemini Web offers Helium and Neon exactly these levels (otAQ7b model policy): Low / Medium / High.
     "gemini-4-neon": (
-        "high",
+        "low",
         (
             ("low", "Low"),
             ("medium", "Medium"),
             ("high", "High"),
-            ("xhigh", "Extra"),
         ),
     ),
     "gemini-4-hydrogen": (
@@ -114,7 +114,6 @@ MODEL_THOUGHT_LEVELS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             ("low", "Low"),
             ("medium", "Medium"),
             ("high", "High"),
-            ("xhigh", "Extra"),
         ),
     ),
     "gemini-4-carbon": (
@@ -7142,8 +7141,26 @@ if __name__ == "__main__":
     parser.add_argument("--install", action="store_true", help="Install all 8 Google AGX providers into T3 Code settings")
     parser.add_argument("--slot", default=None, help="Slot number or T3 instance ID (defaults to AGX_GOOGLE_SLOT)")
     parser.add_argument("--acp", action="store_true", help="Accepted for ACP registry command override compatibility")
+    parser.add_argument("--sign-in", action="store_true", help="Open the account's Google sign-in window, import the Gemini Web session and exit")
+    parser.add_argument("--fresh", action="store_true", help="With --sign-in: clear the saved browser profile first to pick another Google account")
+    parser.add_argument("--sign-out", action="store_true", help="Forget the account's Gemini Web session and exit")
     parsed_args, _unknown = parser.parse_known_args()
     if parsed_args.install:
         install_t3_providers()
+    elif parsed_args.sign_in or parsed_args.sign_out:
+        try:
+            account = resolve_slot_account(parsed_args.slot)
+            if parsed_args.sign_out:
+                clear_account_session(account)
+            else:
+                browser_sign_in(account, fresh=parsed_args.fresh)
+            state_path = Path(account["agx_home"]).expanduser() / "session_state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+            print(json.dumps({"ok": True, "loggedIn": bool(state.get("logged_in")), "email": state.get("email") or None}))
+        except (RpcError, RuntimeError, OSError, ValueError) as error:
+            print(str(error), file=sys.stderr)
+            sys.exit(1)
+        finally:
+            cleanup_login_browsers()
     else:
         main(slot_hint=parsed_args.slot)

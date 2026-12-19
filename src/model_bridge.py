@@ -636,6 +636,99 @@ def _parse_single_tool_call_json(
     return parsed_call
 
 
+# ==============================================================================
+# Prompt budget: Gemini Web rejects any prompt above ~1,000,000 characters with
+# "Request contains an invalid argument" (code=3). Agent harnesses resend their
+# whole history every turn and size it against the API model's token window, so
+# long sessions cross that limit before they compact. Shrink the oldest history
+# so the newest turns, the system prompt and the original task always fit.
+# ==============================================================================
+
+GEMINI_WEB_MAX_PROMPT_CHARS = 1_000_000
+_DEFAULT_PROMPT_CHAR_BUDGET = 900_000
+_KEEP_RECENT_TURNS = 8
+_OLD_TURN_KEEP_CHARS = 6_000
+_FIRST_TURN_KEEP_CHARS = 60_000
+
+
+def prompt_char_budget() -> int:
+    raw = os.environ.get("AGX_PROMPT_CHAR_BUDGET", "").strip()
+    try:
+        value = int(raw) if raw else _DEFAULT_PROMPT_CHAR_BUDGET
+    except ValueError:
+        value = _DEFAULT_PROMPT_CHAR_BUDGET
+    return max(20_000, min(value, GEMINI_WEB_MAX_PROMPT_CHARS - 10_000))
+
+
+def shorten_middle(text: str, keep: int) -> str:
+    """Keep the head and tail of `text`, replacing the middle with an omission note."""
+    if len(text) <= keep:
+        return text
+    room = max(keep - 80, 0)
+    head = room * 2 // 3
+    tail = room - head
+    omitted = len(text) - head - tail
+    tail_text = text[len(text) - tail :] if tail else ""
+    return f"{text[:head]}\n…[{omitted} characters omitted to fit Gemini Web's input limit]…\n{tail_text}"
+
+
+def fit_turns_to_budget(
+    turns: list[tuple[str, str]],
+    reserved: int = 0,
+    budget: int | None = None,
+) -> list[tuple[str, str]]:
+    """Trim a transcript of (label, text) turns so the rendered prompt stays under the budget.
+
+    `reserved` is the size of everything else in the prompt (system instruction, tool protocol).
+    Order of cuts: long old turns are shortened, then the oldest middle turns are dropped, then
+    whatever is still too large (the first task or the newest turn) is shortened in the middle.
+    """
+    limit = (budget if budget is not None else prompt_char_budget()) - max(reserved, 0)
+    limit = max(limit, 10_000)
+
+    def size(items: list[tuple[str, str]]) -> int:
+        return sum(len(label) + len(text) + 6 for label, text in items)
+
+    if not turns or size(turns) <= limit:
+        return turns
+
+    out = list(turns)
+    recent_from = max(1, len(out) - _KEEP_RECENT_TURNS)
+
+    for i in range(1, recent_from):
+        if size(out) <= limit:
+            return out
+        label, text = out[i]
+        if len(text) > _OLD_TURN_KEEP_CHARS:
+            out[i] = (label, shorten_middle(text, _OLD_TURN_KEEP_CHARS))
+
+    if size(out) > limit and len(out[0][1]) > _FIRST_TURN_KEEP_CHARS:
+        out[0] = (out[0][0], shorten_middle(out[0][1], _FIRST_TURN_KEEP_CHARS))
+
+    dropped = 0
+    while size(out) > limit and len(out) > 2:
+        del out[1]
+        dropped += 1
+    if dropped:
+        out.insert(
+            1,
+            (
+                "Context Note",
+                f"{dropped} earlier turns of this conversation were omitted to fit Gemini Web's input limit. "
+                "Re-read files or re-run commands if you need details from them.",
+            ),
+        )
+
+    while size(out) > limit:
+        idx = max(range(len(out)), key=lambda k: len(out[k][1]))
+        label, text = out[idx]
+        target = max(len(text) - (size(out) - limit) - 200, 2_000)
+        if target >= len(text):
+            break
+        out[idx] = (label, shorten_middle(text, target))
+    return out
+
+
 _DANGLING_OPEN_FENCE_RE = re.compile(r"(?:^|\n)```(?:[a-zA-Z_]{0,12})?[ \t]*\r?\n?$")
 _PARTIAL_TAIL_FENCE_RE = re.compile(r"(?:^|\n)`{1,3}(?:[a-zA-Z_]{0,12})?[ \t]*\r?\n?$")
 _LEADING_CLOSE_FENCE_RE = re.compile(r"^[ \t]*\r?\n?```[ \t]*\r?\n?")
@@ -806,6 +899,9 @@ class StreamingToolCallParser:
                 "snippet": buf.strip()[:240],
             })
             return buf, []
+        if buf and self.open_tag.startswith(buf.lstrip()):
+            self.parse_errors.append({"reason": "truncated_open_tag", "snippet": buf.strip()[:240]})
+            return "", []
         return buf, []
 
 
@@ -942,6 +1038,7 @@ def compile_openai_chat_to_prompt(
         raise ProtocolApiError("openai", 400, "invalid_request_error", "Messages contain no usable text.")
 
     full_sys = "\n\n".join(sys_parts)
+    turns = fit_turns_to_budget(turns, reserved=len(full_sys) + 2_000)
     if len(turns) == 1 and turns[0][0] == "User" and not full_sys:
         prompt = turns[0][1]
     else:
@@ -1217,6 +1314,7 @@ def compile_anthropic_messages_to_prompt(
         raise ProtocolApiError("anthropic", 400, "invalid_request_error", "Messages contain no usable text.")
 
     full_sys = "\n\n".join(sys_parts)
+    turns = fit_turns_to_budget(turns, reserved=len(full_sys) + 2_000)
     if len(turns) == 1 and turns[0][0] == "User" and not full_sys:
         prompt = turns[0][1]
     else:

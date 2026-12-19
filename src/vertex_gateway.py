@@ -11,6 +11,7 @@ import base64
 import collections
 import copy
 import datetime
+import hashlib
 import hmac
 import http.server
 import json
@@ -740,6 +741,7 @@ def vertex_contents_to_prompt(
         extra_directives.append(tool_directive)
 
     full_sys = "\n\n".join(part for part in (sys_text, *extra_directives) if part)
+    turns = mb.fit_turns_to_budget(turns, reserved=len(full_sys) + 2_000)
 
     if len(turns) == 1 and turns[0][0] == "user" and not full_sys:
         return turns[0][1]
@@ -754,6 +756,148 @@ def vertex_contents_to_prompt(
             role_label = "User" if role == "user" else ("Model" if role in ("model", "assistant") else role.capitalize())
             sections.append(f"[{role_label}]\n{text}")
     return "\n\n".join(sections)
+
+
+# ------------------------------------------------------------------------------
+# Conversation continuation: one Gemini Web conversation per agent session.
+#
+# Agent clients (Antigravity, Gemini CLI) resend the whole transcript on every step. Pasting it
+# into a new Gemini Web chat each time makes every step a huge first message: Gemini Web answers
+# those slowly, often with its canned error text, or ends the stream before the answer. Instead,
+# a request that extends a transcript this gateway already sent continues that conversation and
+# sends only the new items (tool results, the user's next message).
+# ------------------------------------------------------------------------------
+
+_CONTINUATION_LOCK = threading.Lock()
+_CONTINUATIONS: "collections.OrderedDict[str, list[dict[str, Any]]]" = collections.OrderedDict()
+_CONTINUATION_MAX_KEYS = 128
+_CONTINUATION_MAX_PER_KEY = 6
+_CONTINUATION_TTL_SECONDS = 6 * 3600
+
+# Gemini Web's own failure replies. A reply that is only one of these is not an answer.
+_GEMINI_CANNED_FAILURES = (
+    "i seem to be encountering an error. can i try something else for you?",
+    "i encountered an error doing what you asked. could you try again?",
+    "something went wrong. please try again.",
+)
+
+
+def is_gemini_canned_failure(text: str) -> bool:
+    return " ".join((text or "").split()).strip().lower() in _GEMINI_CANNED_FAILURES
+
+
+def empty_output_error(summary: dict[str, Any]) -> "VertexApiError":
+    phases = summary.get("phases") or []
+    text = str(summary.get("text") or "").strip()
+    reason = (
+        "Gemini Web replied with its generic error message"
+        if text
+        else f"Gemini Web ended the response without an answer (last phase: {phases[-1] if phases else 'none'})"
+    )
+    return VertexApiError(503, "UNAVAILABLE", f"{reason}. Retry the request.")
+
+
+def _normalized_contents(body: dict[str, Any]) -> list[Any]:
+    raw = body.get("contents")
+    if isinstance(raw, dict):
+        return [raw]
+    if isinstance(raw, list):
+        return list(raw)
+    return []
+
+
+def _content_digest(item: Any) -> str:
+    """Digest of one transcript item, ignoring thoughts and signatures that clients add or drop."""
+    if isinstance(item, dict):
+        parts = []
+        for part in item.get("parts") or []:
+            if not isinstance(part, dict) or part.get("thought"):
+                continue
+            parts.append(
+                {k: v for k, v in part.items() if k not in ("thoughtSignature", "thought_signature")}
+            )
+        norm: Any = {"role": str(item.get("role") or "user"), "parts": parts}
+    else:
+        norm = item
+    raw = json.dumps(norm, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _content_role(item: Any) -> str:
+    return str(item.get("role") or "user").strip().lower() if isinstance(item, dict) else "user"
+
+
+def _session_key(body: dict[str, Any], digests: list[str]) -> str:
+    sys_obj = body.get("systemInstruction") or body.get("system_instruction") or ""
+    sys_raw = json.dumps(sys_obj, sort_keys=True, ensure_ascii=False, default=str)
+    head = digests[0] if digests else ""
+    return hashlib.sha256((sys_raw + "\x00" + head).encode("utf-8")).hexdigest()[:24]
+
+
+def find_continuation(body: dict[str, Any]) -> tuple[str, list[str], dict[str, Any] | None, int]:
+    """Returns (session key, digests of this request, matching session or None, items it covers)."""
+    contents = _normalized_contents(body)
+    digests = [_content_digest(item) for item in contents]
+    key = _session_key(body, digests)
+    now = time.time()
+    best: dict[str, Any] | None = None
+    best_len = 0
+    with _CONTINUATION_LOCK:
+        for rec in _CONTINUATIONS.get(key, []):
+            covered = len(rec["digests"])
+            if now - rec["updated"] > _CONTINUATION_TTL_SECONDS:
+                continue
+            if covered < len(digests) and covered > best_len and digests[:covered] == rec["digests"]:
+                best, best_len = dict(rec), covered
+    return key, digests, best, best_len
+
+
+def record_continuation(
+    key: str,
+    digests: list[str],
+    summary: dict[str, Any],
+    nonce: str,
+    previous: dict[str, Any] | None,
+) -> None:
+    conv = str(summary.get("conversationId") or "")
+    req = str(summary.get("requestId") or "")
+    resp = str(summary.get("responseId") or "")
+    if not (conv and req and resp and digests):
+        return
+    rec = {
+        "digests": list(digests),
+        "conversation_id": conv,
+        "request_id": req,
+        "response_id": resp,
+        "nonce": nonce,
+        "updated": time.time(),
+    }
+    with _CONTINUATION_LOCK:
+        recs = _CONTINUATIONS.pop(key, [])
+        if previous is not None:
+            recs = [r for r in recs if r.get("conversation_id") != previous.get("conversation_id")]
+        recs.append(rec)
+        _CONTINUATIONS[key] = recs[-_CONTINUATION_MAX_PER_KEY:]
+        while len(_CONTINUATIONS) > _CONTINUATION_MAX_KEYS:
+            _CONTINUATIONS.popitem(last=False)
+
+
+def continuation_prompt(body: dict[str, Any], covered: int, open_tag: str, close_tag: str) -> str | None:
+    """The new transcript items after `covered`, without the model reply Gemini already has."""
+    tail = _normalized_contents(body)[covered:]
+    while tail and _content_role(tail[0]) in ("model", "assistant"):
+        tail = tail[1:]
+    if not tail:
+        return None
+    try:
+        text = vertex_contents_to_prompt({"contents": tail})
+    except VertexApiError:
+        return None
+    lead = "[Continuation of this conversation: new input from the caller."
+    if open_tag and close_tag:
+        lead += f" Call client tools with the same {open_tag}...{close_tag} envelopes as before."
+    lead += "]"
+    return f"{lead}\n\n{text}"
 
 
 def extract_vertex_thinking_options(
@@ -1428,6 +1572,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         action_label = ""
         error_summary = ""
         self._last_error_summary = ""
+        self._turn_note = ""
 
         with self.server.stats_lock:
             self.server.total_requests += 1
@@ -1657,7 +1802,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     "action": action_label,
                     "status": status_code,
                     "elapsed": round(elapsed, 2),
-                    "error": error_summary or getattr(self, "_last_error_summary", ""),
+                    "error": error_summary
+                    or getattr(self, "_last_error_summary", "")
+                    or getattr(self, "_turn_note", ""),
                 })
 
     def _resolve_model_with_suffix(
@@ -1728,11 +1875,22 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             route["model"], state, default_model
         )
         v_tools, v_tool_mode, v_forced_tool = mb.normalize_vertex_tools(body)
-        tool_nonce = mb.new_tool_call_nonce() if v_tools else ""
-        tool_directive = mb.build_tool_protocol_directive(
-            v_tools, nonce=tool_nonce, mode=v_tool_mode, forced_name=v_forced_tool
-        )
-        prompt = vertex_contents_to_prompt(body, tool_directive=tool_directive)
+        session_key, session_digests, session, covered = find_continuation(body)
+        prompt = None
+        tool_nonce = ""
+        if session is not None and (not v_tools or session.get("nonce")):
+            tool_nonce = str(session.get("nonce") or "") if v_tools else ""
+            open_tag, close_tag = mb.make_tool_tags(tool_nonce)
+            prompt = continuation_prompt(body, covered, open_tag, close_tag)
+        if prompt is None:
+            session = None
+            tool_nonce = mb.new_tool_call_nonce() if v_tools else ""
+            tool_directive = mb.build_tool_protocol_directive(
+                v_tools, nonce=tool_nonce, mode=v_tool_mode, forced_name=v_forced_tool
+            )
+            prompt = vertex_contents_to_prompt(body, tool_directive=tool_directive)
+        elif v_tool_mode == "forced" and v_forced_tool:
+            prompt += f'\n\nYou MUST invoke tool "{v_forced_tool}" now.'
         default_effort = inferred_effort or self.server.default_effort or str(cfg.get("default_effort") or "")
         header_effort = (self.headers.get("x-agx-effort") or "").strip()
         effort, include_thoughts = extract_vertex_thinking_options(
@@ -1742,6 +1900,16 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         )
         transport, feature_mode, conv_id = self._resolve_transport_and_feature(cfg, state, effort, protocol="vertex")
         stop_sequences = extract_stop_sequences(body)
+        parent_request_id = ""
+        parent_response_id = ""
+        if session is not None and not conv_id:
+            conv_id = str(session["conversation_id"])
+            parent_request_id = str(session["request_id"])
+            parent_response_id = str(session["response_id"])
+        self._turn_note = (
+            f"{'continued' if session is not None else 'new'} conversation, "
+            f"{len(prompt)} prompt chars, {len(session_digests)} items"
+        )
         return {
             "bg3_model": bg3_model,
             "mode_id": mode_id or None,
@@ -1752,6 +1920,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "transport": transport,
             "feature_mode": feature_mode,
             "conversation_id": conv_id,
+            "parent_request_id": parent_request_id,
+            "parent_response_id": parent_response_id,
+            "session_key": session_key,
+            "session_digests": session_digests,
+            "session": session,
             "stop_sequences": stop_sequences,
             "tool_nonce": tool_nonce,
             "allowed_tool_names": {t["name"] for t in v_tools},
@@ -1790,6 +1963,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             transport=prep["transport"],
             feature_mode=prep["feature_mode"],
             conversation_id=prep["conversation_id"],
+            parent_request_id=prep.get("parent_request_id", ""),
+            parent_response_id=prep.get("parent_response_id", ""),
             timeout=self.server.upstream_timeout,
             allow_unauth=self.server.allow_unauth_upstream,
             persist_conversation=False,
@@ -1798,6 +1973,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             raise map_upstream_error_to_vertex(result)
 
         summary = result["summary"]
+        if not str(summary.get("text") or "").strip() or is_gemini_canned_failure(str(summary.get("text") or "")):
+            raise empty_output_error(summary)
+        record_continuation(
+            prep["session_key"], prep["session_digests"], summary, prep["tool_nonce"], prep["session"]
+        )
         answer_text = str(summary.get("text") or "")
         if prep["stop_sequences"]:
             sf = StopSequenceFilter(prep["stop_sequences"])
@@ -1945,6 +2125,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             transport=prep["transport"],
             feature_mode=prep["feature_mode"],
             conversation_id=prep["conversation_id"],
+            parent_request_id=prep.get("parent_request_id", ""),
+            parent_response_id=prep.get("parent_response_id", ""),
             timeout=self.server.upstream_timeout,
             allow_unauth=self.server.allow_unauth_upstream,
             persist_conversation=False,
@@ -1962,6 +2144,17 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             raise map_upstream_error_to_vertex(result)
 
         summary = result.get("summary") or {}
+        final_text = str(summary.get("text") or "")
+        # Nothing was sent yet and Gemini gave no answer (stream ended mid-thinking, or only its
+        # canned failure text): report a retryable error instead of an empty reply.
+        if not headers_committed and not stop_filter.stopped and (
+            not final_text.strip() or is_gemini_canned_failure(final_text)
+        ):
+            raise empty_output_error(summary)
+        if not upstream_failed:
+            record_continuation(
+                prep["session_key"], prep["session_digests"], summary, prep["tool_nonce"], prep["session"]
+            )
         if summary.get("responseId"):
             response_id = str(summary["responseId"])
 
@@ -2002,6 +2195,26 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
         full_answer = "".join(emitted_answer_parts)
         full_thought = "".join(emitted_thought_parts) or "\n".join(str(t) for t in (summary.get("thoughts") or []) if t)
+        if (
+            headers_committed
+            and not stop_filter.stopped
+            and not tc_parser.all_calls
+            and (not full_answer.strip() or is_gemini_canned_failure(full_answer))
+        ):
+            # Only thoughts went out: end the stream with an error the client retries, instead of
+            # an empty reply that agents reject as "no output text or tool calls".
+            v_err = empty_output_error({**summary, "text": full_answer})
+            _emit_chunk({"error": {"code": v_err.http_code, "message": v_err.message, "status": v_err.rpc_status}})
+            try:
+                if not sse:
+                    self._write_http_chunk(b"\n]\n", use_chunked)
+                if use_chunked:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return 499
+            self._last_error_summary = f"{v_err.rpc_status}: {v_err.message[:160]}"
+            return v_err.http_code
         final_parts: list[dict[str, Any]] = []
         if not headers_committed and prep["include_thoughts"] and full_thought:
             final_parts.append({"text": full_thought, "thought": True})
@@ -3752,7 +3965,7 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
         st = int(entry.get("status", 200))
         badge = pal.ok(str(st)) if st < 400 else pal.error(str(st))
         mdl = f" [{entry['model']}]" if entry.get("model") else ""
-        err_note = f" | {entry['error']}" if st >= 400 and entry.get("error") else ""
+        err_note = f" | {entry['error']}" if entry.get("error") else ""
         print(
             f"{pal.meta(entry['time'])} {entry['method']} {entry['path']}{mdl} -> {badge} ({entry['elapsed']:.2f}s){err_note}",
             flush=True,

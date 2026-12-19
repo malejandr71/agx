@@ -782,11 +782,34 @@ _GEMINI_CANNED_FAILURES = (
 )
 
 
+# When Gemini Web leaves Neon requests unanswered (they never leave the ROUTED phase, or the
+# stream ends mid-thinking), keep the agent working on Helium for a while instead of failing
+# every step.
+_PRO_FALLBACK_MODEL = "gemini-4-hydrogen"
+_PRO_COOLDOWN_SECONDS = float(os.environ.get("AGX_PRO_COOLDOWN_SECONDS", "900") or 900)
+_PRO_COOLDOWN_UNTIL = [0.0]
+
+
+def is_pro_model_name(raw_model: str) -> bool:
+    low = strip_model_resource_prefix(raw_model).lower()
+    return "neon" in low
+
+
+def pro_cooldown_remaining() -> float:
+    return max(0.0, _PRO_COOLDOWN_UNTIL[0] - time.time())
+
+
+def start_pro_cooldown() -> None:
+    _PRO_COOLDOWN_UNTIL[0] = time.time() + _PRO_COOLDOWN_SECONDS
+
+
 def is_gemini_canned_failure(text: str) -> bool:
     return " ".join((text or "").split()).strip().lower() in _GEMINI_CANNED_FAILURES
 
 
-def empty_output_error(summary: dict[str, Any]) -> "VertexApiError":
+def empty_output_error(summary: dict[str, Any], prep: dict[str, Any] | None = None) -> "VertexApiError":
+    if prep is not None and prep.get("pro_requested"):
+        start_pro_cooldown()
     phases = summary.get("phases") or []
     text = str(summary.get("text") or "").strip()
     reason = (
@@ -794,6 +817,8 @@ def empty_output_error(summary: dict[str, Any]) -> "VertexApiError":
         if text
         else f"Gemini Web ended the response without an answer (last phase: {phases[-1] if phases else 'none'})"
     )
+    if prep is not None and prep.get("pro_requested"):
+        reason += f"; Neon goes to Helium for the next {_PRO_COOLDOWN_SECONDS / 60:.0f} minutes"
     return VertexApiError(503, "UNAVAILABLE", f"{reason}. Retry the request.")
 
 
@@ -1871,8 +1896,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 "Gemini Agent backend is not logged in. Run `agx login` first.",
             )
         default_model = self.server.default_model or str(cfg.get("default_model") or "")
+        requested_model = str(route["model"])
+        pro_requested = is_pro_model_name(requested_model)
+        pro_fallback = pro_requested and pro_cooldown_remaining() > 0
         bg3_model, mode_id, canonical_model, inferred_effort, _ = self._resolve_model_with_suffix(
-            route["model"], state, default_model
+            _PRO_FALLBACK_MODEL if pro_fallback else requested_model, state, default_model
         )
         v_tools, v_tool_mode, v_forced_tool = mb.normalize_vertex_tools(body)
         session_key, session_digests, session, covered = find_continuation(body)
@@ -1909,6 +1937,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         self._turn_note = (
             f"{'continued' if session is not None else 'new'} conversation, "
             f"{len(prompt)} prompt chars, {len(session_digests)} items"
+            + (f", Neon unanswered recently: sent to Helium ({pro_cooldown_remaining():.0f}s left)" if pro_fallback else "")
         )
         return {
             "bg3_model": bg3_model,
@@ -1925,6 +1954,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "session_key": session_key,
             "session_digests": session_digests,
             "session": session,
+            "pro_requested": pro_requested and not pro_fallback,
             "stop_sequences": stop_sequences,
             "tool_nonce": tool_nonce,
             "allowed_tool_names": {t["name"] for t in v_tools},
@@ -1974,7 +2004,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
         summary = result["summary"]
         if not str(summary.get("text") or "").strip() or is_gemini_canned_failure(str(summary.get("text") or "")):
-            raise empty_output_error(summary)
+            raise empty_output_error(summary, prep)
         record_continuation(
             prep["session_key"], prep["session_digests"], summary, prep["tool_nonce"], prep["session"]
         )
@@ -2150,7 +2180,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         if not headers_committed and not stop_filter.stopped and (
             not final_text.strip() or is_gemini_canned_failure(final_text)
         ):
-            raise empty_output_error(summary)
+            raise empty_output_error(summary, prep)
         if not upstream_failed:
             record_continuation(
                 prep["session_key"], prep["session_digests"], summary, prep["tool_nonce"], prep["session"]
@@ -2203,7 +2233,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         ):
             # Only thoughts went out: end the stream with an error the client retries, instead of
             # an empty reply that agents reject as "no output text or tool calls".
-            v_err = empty_output_error({**summary, "text": full_answer})
+            v_err = empty_output_error({**summary, "text": full_answer}, prep)
             _emit_chunk({"error": {"code": v_err.http_code, "message": v_err.message, "status": v_err.rpc_status}})
             try:
                 if not sse:

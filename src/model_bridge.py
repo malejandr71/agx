@@ -627,6 +627,35 @@ def _parse_single_tool_call_json_with_error(
     }, ""
 
 
+_BARE_CALL_START_RE = re.compile(r'^(?:```(?:json)?\s*)?\{\s*"(?:name|tool|function)"\s*:', re.IGNORECASE)
+
+
+def _may_be_bare_tool_call(text: str) -> bool:
+    """Whether a reply so far could still be a bare JSON tool call (checked again at the end)."""
+    probe = text.lstrip()
+    if not probe:
+        return True
+    if len(text) > 64_000:
+        return False
+    if _BARE_CALL_START_RE.match(probe):
+        return True
+    # Still too short to tell: a prefix of ```json{"name": or {"name":
+    for sample in ('```json\n{"name":', '```\n{"name":', '{"name":', '{ "name":', '{"tool":'):
+        if sample.startswith(probe):
+            return True
+    return False
+
+
+def parse_bare_tool_call(text: str, allowed_names: set[str] | None) -> dict[str, Any] | None:
+    """A whole reply that is only `{"name": <known tool>, "arguments": {...}}` (optionally fenced)."""
+    if not allowed_names or not _BARE_CALL_START_RE.match(text.lstrip()):
+        return None
+    call, _ = _parse_single_tool_call_json_with_error(text, allowed_names)
+    if call is None or call["name"] not in allowed_names:
+        return None
+    return call
+
+
 def _parse_single_tool_call_json(
     raw_inner: str,
     allowed_names: set[str] | None = None,
@@ -748,6 +777,10 @@ class StreamingToolCallParser:
         self._at_line_start = True
         self.all_calls: list[dict[str, Any]] = []
         self.parse_errors: list[dict[str, str]] = []
+        # A reply that starts like a bare JSON tool call (no envelope tags) is held until the end,
+        # so it becomes a tool call instead of leaking to the user as text.
+        self._lead = ""
+        self._lead_done = not allowed_names
 
     @property
     def enabled(self) -> bool:
@@ -766,6 +799,13 @@ class StreamingToolCallParser:
             return "", []
         if not self.enabled:
             return delta, []
+
+        if not self._lead_done:
+            self._lead += delta
+            if self.open_tag not in self._lead and _may_be_bare_tool_call(self._lead):
+                return "", []
+            self._lead_done = True
+            delta, self._lead = self._lead, ""
 
         self._buf += delta
         visible_out: list[str] = []
@@ -875,6 +915,17 @@ class StreamingToolCallParser:
 
     def flush(self) -> tuple[str, list[dict[str, Any]]]:
         """流结束时冲刷残余缓冲区。"""
+        if not self._lead_done:
+            self._lead_done = True
+            lead, self._lead = self._lead, ""
+            bare = parse_bare_tool_call(lead, self.allowed_names)
+            if bare is not None:
+                self.all_calls.append(bare)
+                return "", [bare]
+            if lead:
+                vis, calls = self.feed(lead)
+                rest_vis, rest_calls = self.flush()
+                return vis + rest_vis, calls + rest_calls
         if not self.enabled or not self._buf:
             rem = self._buf
             self._buf = ""

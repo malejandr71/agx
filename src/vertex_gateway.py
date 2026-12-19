@@ -33,6 +33,7 @@ from typing import Any, Callable
 
 import agx_cli as ga
 import model_bridge as mb
+import webapi_backend
 
 DEFAULT_GW_HOST = "127.0.0.1"
 DEFAULT_GW_PORT = 18080
@@ -610,6 +611,37 @@ def estimate_tokens(text: str) -> int:
     return max(1, cjk_count + (other_chars + 3) // 4)
 
 
+_BASE64_RUN_RE = re.compile(r"^[A-Za-z0-9+/=\s_-]+$")
+
+
+def binary_attachment_note(mime: str, b64_len: int) -> str:
+    size_mb = b64_len * 3 / 4 / (1024 * 1024)
+    return (
+        f"[Binary attachment {mime or 'unknown type'}, {size_mb:.1f} MB: Gemini Web through this "
+        "gateway receives text only, so its content is not included]"
+    )
+
+
+def strip_binary_payloads(value: Any) -> Any:
+    """Replace inline media and long base64 strings in tool payloads with a short note."""
+    if isinstance(value, dict):
+        inline = value.get("inlineData") or value.get("inline_data")
+        if isinstance(inline, dict) and isinstance(inline.get("data"), str):
+            mime = str(inline.get("mimeType") or inline.get("mime_type") or "")
+            if not (mime.startswith("text/") or mime in _TEXT_MIME_TYPES):
+                return {"note": binary_attachment_note(mime, len(inline["data"]))}
+        if isinstance(value.get("data"), str) and (value.get("mimeType") or value.get("mime_type")):
+            mime = str(value.get("mimeType") or value.get("mime_type") or "")
+            if not (mime.startswith("text/") or mime in _TEXT_MIME_TYPES) and len(value["data"]) > 512:
+                return {**{k: v for k, v in value.items() if k != "data"}, "data": binary_attachment_note(mime, len(value["data"]))}
+        return {k: strip_binary_payloads(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [strip_binary_payloads(v) for v in value]
+    if isinstance(value, str) and len(value) > 20_000 and " " not in value[:2000] and _BASE64_RUN_RE.match(value[:4000]):
+        return binary_attachment_note("", len(value))
+    return value
+
+
 def _extract_parts_text(parts: Any, *, skip_thoughts: bool = True) -> str:
     """提取 Vertex AI Content.parts 中的文本，兼容 text/* inlineData，显式拒绝二进制媒体防静默丢失。"""
     if isinstance(parts, str):
@@ -639,28 +671,23 @@ def _extract_parts_text(parts: Any, *, skip_thoughts: bool = True) -> str:
                     raise VertexApiError(400, "INVALID_ARGUMENT", f"Invalid base64 in inlineData: {exc}") from exc
                 chunks.append(f"[Attached {mime}]\n{decoded}")
                 continue
-            raise VertexApiError(
-                400,
-                "INVALID_ARGUMENT",
-                f"Unsupported binary inlineData mimeType '{mime or 'unknown'}': "
-                "local BG3 gateway currently supports text parts and UTF-8 text/* inlineData only.",
-            )
+            chunks.append(binary_attachment_note(mime, len(b64_data)) + "\n")
+            continue
         file_data = part.get("fileData") or part.get("file_data")
         if isinstance(file_data, dict):
-            raise VertexApiError(
-                400,
-                "INVALID_ARGUMENT",
-                "fileData URI references are not supported by the local BG3 text gateway.",
-            )
+            uri = str(file_data.get("fileUri") or file_data.get("file_uri") or "").strip()
+            mime = str(file_data.get("mimeType") or file_data.get("mime_type") or "").strip()
+            chunks.append(f"[Attached file {mime or 'unknown type'}: {uri or 'no URI'} (not forwarded)]\n")
+            continue
         fn_call = part.get("functionCall") or part.get("function_call")
         if isinstance(fn_call, dict):
             sep = "\n" if chunks and not chunks[-1].endswith("\n") else ""
-            chunks.append(f"{sep}[FunctionCall] {json.dumps(fn_call, ensure_ascii=False)}\n")
+            chunks.append(f"{sep}[FunctionCall] {json.dumps(strip_binary_payloads(fn_call), ensure_ascii=False)}\n")
             continue
         fn_resp = part.get("functionResponse") or part.get("function_response")
         if isinstance(fn_resp, dict):
             sep = "\n" if chunks and not chunks[-1].endswith("\n") else ""
-            chunks.append(f"{sep}[FunctionResponse] {json.dumps(fn_resp, ensure_ascii=False)}\n")
+            chunks.append(f"{sep}[FunctionResponse] {json.dumps(strip_binary_payloads(fn_resp), ensure_ascii=False)}\n")
             continue
     return "".join(chunks)
 
@@ -707,6 +734,8 @@ def vertex_contents_to_prompt(
         if not isinstance(item, dict):
             continue
         role = str(item.get("role") or "user").strip().lower()
+        if _has_function_response(item):
+            role = "tool"  # Antigravity files tool results under the model role
         text = _extract_parts_text(item.get("parts"), skip_thoughts=True)
         if text:
             turns.append((role, text))
@@ -773,12 +802,15 @@ _CONTINUATIONS: "collections.OrderedDict[str, list[dict[str, Any]]]" = collectio
 _CONTINUATION_MAX_KEYS = 128
 _CONTINUATION_MAX_PER_KEY = 6
 _CONTINUATION_TTL_SECONDS = 6 * 3600
+_LAST_MISS = [""]
 
 # Gemini Web's own failure replies. A reply that is only one of these is not an answer.
 _GEMINI_CANNED_FAILURES = (
     "i seem to be encountering an error. can i try something else for you?",
     "i encountered an error doing what you asked. could you try again?",
     "something went wrong. please try again.",
+    "i'm having a hard time fulfilling your request. can i help you with something else instead?",
+    "i'm having a hard time fulfilling that request. can i help you with something else instead?",
 )
 
 
@@ -804,7 +836,8 @@ def start_pro_cooldown() -> None:
 
 
 def is_gemini_canned_failure(text: str) -> bool:
-    return " ".join((text or "").split()).strip().lower() in _GEMINI_CANNED_FAILURES
+    norm = " ".join((text or "").replace("\u2019", "'").split()).strip().lower()
+    return norm in _GEMINI_CANNED_FAILURES
 
 
 def empty_output_error(summary: dict[str, Any], prep: dict[str, Any] | None = None) -> "VertexApiError":
@@ -848,15 +881,40 @@ def _content_digest(item: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
+def _has_function_response(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    return any(
+        isinstance(part, dict) and (part.get("functionResponse") or part.get("function_response"))
+        for part in item.get("parts") or []
+    )
+
+
 def _content_role(item: Any) -> str:
     return str(item.get("role") or "user").strip().lower() if isinstance(item, dict) else "user"
 
 
 def _session_key(body: dict[str, Any], digests: list[str]) -> str:
-    sys_obj = body.get("systemInstruction") or body.get("system_instruction") or ""
-    sys_raw = json.dumps(sys_obj, sort_keys=True, ensure_ascii=False, default=str)
-    head = digests[0] if digests else ""
-    return hashlib.sha256((sys_raw + "\x00" + head).encode("utf-8")).hexdigest()[:24]
+    # The first transcript item identifies the session. Agents rewrite their system
+    # instruction every step (time, state), so it is not part of the key.
+    # Only the first part of the first item: agents append reminders to their newest user turn,
+    # which at the start of a session is also the first one.
+    contents = _normalized_contents(body)
+    first = contents[0] if contents else None
+    if isinstance(first, dict):
+        parts = [p for p in (first.get("parts") or []) if not (isinstance(p, dict) and p.get("thought"))]
+        first = {"role": first.get("role") or "user", "parts": parts[:1]}
+    head = _content_digest(first) if first is not None else ""
+    return hashlib.sha256(("session\x00" + head).encode("utf-8")).hexdigest()[:24]
+
+
+def _common_prefix(left: list[str], right: list[str]) -> int:
+    n = 0
+    for a, b in zip(left, right):
+        if a != b:
+            break
+        n += 1
+    return n
 
 
 def find_continuation(body: dict[str, Any]) -> tuple[str, list[str], dict[str, Any] | None, int]:
@@ -867,13 +925,24 @@ def find_continuation(body: dict[str, Any]) -> tuple[str, list[str], dict[str, A
     now = time.time()
     best: dict[str, Any] | None = None
     best_len = 0
+    seen_prefix = -1
     with _CONTINUATION_LOCK:
         for rec in _CONTINUATIONS.get(key, []):
-            covered = len(rec["digests"])
             if now - rec["updated"] > _CONTINUATION_TTL_SECONDS:
                 continue
-            if covered < len(digests) and covered > best_len and digests[:covered] == rec["digests"]:
-                best, best_len = dict(rec), covered
+            sent = len(rec["digests"])
+            shared = _common_prefix(rec["digests"], digests)
+            seen_prefix = max(seen_prefix, shared)
+            # Agents may rewrite the last item they sent (an ephemeral reminder in the newest
+            # user turn); everything before it must match. The rewritten item is sent again.
+            if shared >= sent - 1 and shared < len(digests) and (best is None or shared > best_len):
+                best, best_len = dict(rec), shared
+    if best is not None:
+        _LAST_MISS[0] = ""
+    if best is None:
+        _LAST_MISS[0] = (
+            "no earlier session" if seen_prefix < 0 else f"history changed at item {seen_prefix + 1}"
+        )
     return key, digests, best, best_len
 
 
@@ -910,9 +979,12 @@ def record_continuation(
 def continuation_prompt(body: dict[str, Any], covered: int, open_tag: str, close_tag: str) -> str | None:
     """The new transcript items after `covered`, without the model reply Gemini already has."""
     tail = _normalized_contents(body)[covered:]
-    while tail and _content_role(tail[0]) in ("model", "assistant"):
+    # Skip the reply Gemini already has. Tool results are the caller's input even when the
+    # client files them under the model role (Antigravity does).
+    while tail and _content_role(tail[0]) in ("model", "assistant") and not _has_function_response(tail[0]):
         tail = tail[1:]
     if not tail:
+        _LAST_MISS[0] = "nothing new after the last reply"
         return None
     try:
         text = vertex_contents_to_prompt({"contents": tail})
@@ -923,6 +995,40 @@ def continuation_prompt(body: dict[str, Any], covered: int, open_tag: str, close
         lead += f" Call client tools with the same {open_tag}...{close_tag} envelopes as before."
     lead += "]"
     return f"{lead}\n\n{text}"
+
+
+def _upstream_stream_turn(prompt: str, state: dict[str, Any], cookie_str: str, **kwargs: Any) -> dict[str, Any]:
+    """Sends one turn to Gemini Web.
+
+    Uses the gemini_webapi backend (the Gemini app's own StreamGenerate endpoint with a Chrome TLS
+    fingerprint and cookie rotation) when it is installed, and AGX's BG3 GraphQL path otherwise
+    or when AGX_BACKEND=bg3.
+    """
+    backend = webapi_backend.backend_for(ga.BASE_DIR)
+    if backend is None:
+        return ga.stream_gemini_turn(prompt, state, cookie_str, **kwargs)
+    model_id = str(kwargs.get("mode_id") or "")
+    result = backend.stream_turn(
+        prompt,
+        model_id=model_id,
+        effort=str(kwargs.get("effort") or "") or None,
+        conversation_id=str(kwargs.get("conversation_id") or ""),
+        parent_request_id=str(kwargs.get("parent_request_id") or ""),
+        parent_response_id=str(kwargs.get("parent_response_id") or ""),
+        timeout=float(kwargs.get("timeout") or 600),
+        on_frame=kwargs.get("on_frame"),
+        cancel_event=kwargs.get("cancel_event"),
+    )
+    if not result.get("ok") and not result.get("cancelled") and model_id:
+        pro_ids = {
+            str(rec.get("id") or "")
+            for rec in (state.get("available_models") or [])
+            if isinstance(rec, dict) and rec.get("mode_category") == "MODE_CATEGORY_PRO"
+        }
+        if model_id in pro_ids:
+            # Neon failing outright (e.g. Gemini code 1095): the agent's retry goes to Helium.
+            start_pro_cooldown()
+    return result
 
 
 def extract_vertex_thinking_options(
@@ -1526,7 +1632,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             )
 
     def _read_json_body(self) -> dict[str, Any]:
-        max_bytes = 20 * 1024 * 1024  # 20 MB 防护上限
+        # Agent tool results can carry audio, video and images inline (base64); those are
+        # replaced by a short note before reaching Gemini Web, so accept large bodies.
+        max_bytes = 512 * 1024 * 1024
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             chunks: list[bytes] = []
@@ -1934,9 +2042,16 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             conv_id = str(session["conversation_id"])
             parent_request_id = str(session["request_id"])
             parent_response_id = str(session["response_id"])
+        if os.environ.get("AGX_DUMP_PROMPTS", "").strip() == "1":
+            try:
+                dump = Path(ga.BASE_DIR) / "prompt-dumps"
+                dump.mkdir(mode=0o700, exist_ok=True)
+                (dump / f"{time.strftime('%H%M%S')}-{len(prompt)}.txt").write_text(prompt, encoding="utf-8")
+            except OSError:
+                pass
         self._turn_note = (
-            f"{'continued' if session is not None else 'new'} conversation, "
-            f"{len(prompt)} prompt chars, {len(session_digests)} items"
+            ("continued conversation, " if session is not None else f"new conversation ({_LAST_MISS[0]}), ")
+            + f"{len(prompt)} prompt chars, {len(session_digests)} items"
             + (f", Neon unanswered recently: sent to Helium ({pro_cooldown_remaining():.0f}s left)" if pro_fallback else "")
         )
         return {
@@ -1983,7 +2098,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
     ) -> int:
         prep = self._prepare_upstream_turn(route, body, cfg, state, cookie_str)
         create_time = _utc_iso_now()
-        result = ga.stream_gemini_turn(
+        result = _upstream_stream_turn(
             prep["prompt"],
             state,
             cookie_str,
@@ -2145,7 +2260,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                 )
 
-        result = ga.stream_gemini_turn(
+        result = _upstream_stream_turn(
             prep["prompt"],
             state,
             cookie_str,
@@ -2181,10 +2296,6 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             not final_text.strip() or is_gemini_canned_failure(final_text)
         ):
             raise empty_output_error(summary, prep)
-        if not upstream_failed:
-            record_continuation(
-                prep["session_key"], prep["session_digests"], summary, prep["tool_nonce"], prep["session"]
-            )
         if summary.get("responseId"):
             response_id = str(summary["responseId"])
 
@@ -2245,6 +2356,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 return 499
             self._last_error_summary = f"{v_err.rpc_status}: {v_err.message[:160]}"
             return v_err.http_code
+        if not upstream_failed:
+            # Only a real answer moves the session on; a retry of a failed step regenerates it.
+            record_continuation(
+                prep["session_key"], prep["session_digests"], summary, prep["tool_nonce"], prep["session"]
+            )
         final_parts: list[dict[str, Any]] = []
         if not headers_committed and prep["include_thoughts"] and full_thought:
             final_parts.append({"text": full_thought, "thought": True})
@@ -2339,7 +2455,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         canonical_model = prep["canonical_model"]
 
         if not prep["stream"]:
-            result = ga.stream_gemini_turn(
+            result = _upstream_stream_turn(
                 prep["prompt"],
                 state,
                 cookie_str,
@@ -2574,7 +2690,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         hb_thread = threading.Thread(target=_keepalive_heartbeat, daemon=True)
         hb_thread.start()
         try:
-            result = ga.stream_gemini_turn(
+            result = _upstream_stream_turn(
                 prep["prompt"],
                 state,
                 cookie_str,
@@ -2782,7 +2898,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             }
 
         if not prep["stream"]:
-            result = ga.stream_gemini_turn(
+            result = _upstream_stream_turn(
                 prep["prompt"],
                 state,
                 cookie_str,
@@ -2964,7 +3080,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if stop_filter.stopped:
                     cancel_event.set()
 
-        result = ga.stream_gemini_turn(
+        result = _upstream_stream_turn(
             prep["prompt"],
             state,
             cookie_str,
@@ -3091,7 +3207,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         input_toks = estimate_tokens(prep["prompt"])
 
         if not prep["stream"]:
-            result = ga.stream_gemini_turn(
+            result = _upstream_stream_turn(
                 prep["prompt"],
                 state,
                 cookie_str,
@@ -3331,7 +3447,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if stop_filter.stopped:
                     cancel_event.set()
 
-        result = ga.stream_gemini_turn(
+        result = _upstream_stream_turn(
             prep["prompt"],
             state,
             cookie_str,

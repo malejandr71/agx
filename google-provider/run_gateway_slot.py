@@ -61,7 +61,8 @@ def main() -> None:
             "--location",
             "global",
             "--timeout",
-            "150",
+            # Pro models can think for minutes before answering; the backend streams meanwhile.
+            "900",
             "--feature-mode",
             "chat",
         ],

@@ -48,6 +48,8 @@ GOOGLE_COOKIE_WHITELIST: tuple[str, ...] = (
     "OSID",
     "__Secure-OSID",
     "NID",
+    # Set after solving google.com/sorry; without it a flagged network gets only verification pages.
+    "GOOGLE_ABUSE_EXEMPTION",
     "AEC",
     "SEARCH_SAMESITE",
 )

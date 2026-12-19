@@ -1,0 +1,468 @@
+"""Gemini Web backend on `gemini_webapi` for the local gateway.
+
+The gateway's original path (BG3 GraphQL `executeSubscription` over plain curl/urllib) is not
+what the Gemini app sends any more. Google answers it slowly or not at all for Pro models
+(Neon stays in ROUTED until the stream is cut), and treats it as automated traffic. The Gemini
+app itself sends `StreamGenerate`; `gemini_webapi` speaks that endpoint with a Chrome TLS
+fingerprint, reconnects while the model is still thinking, and rotates `__Secure-1PSIDTS`
+before it expires, so the account's cookies behave like an API credential.
+
+One client per gateway process (one AGX account). It runs on its own asyncio loop thread and
+serves the gateway's request threads through `stream_turn`, which returns the same result shape
+as `agx_cli.stream_gemini_turn`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+try:  # pragma: no cover - availability depends on the gateway's interpreter
+    from gemini_webapi import GeminiClient
+    from gemini_webapi.client import ChatSession
+
+    AVAILABLE = True
+    _IMPORT_ERROR = ""
+except Exception as exc:  # noqa: BLE001
+    AVAILABLE = False
+    _IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
+
+# Cookies the client may rotate and that AGX keeps in cookie.txt.
+_PERSISTED_COOKIES = (
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PSIDTS",
+    "__Secure-3PSIDTS",
+    "__Secure-1PSIDCC",
+    "__Secure-3PSIDCC",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+    "SAPISID",
+    "APISID",
+    "SSID",
+    "HSID",
+    "SID",
+    "SIDCC",
+    "NID",
+    "AEC",
+    "GOOGLE_ABUSE_EXEMPTION",
+)
+
+# Gemini Web's thinking levels (requestedThinkingLevel numbers): Low = Standard, High = Extended.
+_THINKING_LEVELS = {"low": 1, "standard": 1, "medium": 4, "high": 2, "extended": 2, "xhigh": 2, "max": 2}
+
+
+# TLS fingerprints to try, newest first. Some networks reset the large post-quantum Chrome
+# ClientHello (chrome136+), so the backend uses the newest one that connects.
+_IMPERSONATIONS = tuple(
+    x.strip()
+    for x in os.environ.get("AGX_WEBAPI_IMPERSONATE", "chrome145,chrome131,chrome124,chrome").split(",")
+    if x.strip()
+)
+
+
+def pick_impersonation() -> str:
+    """The newest browser fingerprint whose TLS handshake with Gemini succeeds on this network."""
+    from curl_cffi import requests as cffi_requests
+
+    for name in _IMPERSONATIONS:
+        for _ in range(2):
+            try:
+                cffi_requests.get(
+                    "https://gemini.google.com/", impersonate=name, timeout=12, allow_redirects=False
+                )
+                return name
+            except Exception:  # noqa: BLE001
+                continue
+    return _IMPERSONATIONS[-1]
+
+
+def thinking_level_number(effort: str | None) -> int | None:
+    return _THINKING_LEVELS.get((effort or "").strip().lower())
+
+
+class WebApiError(RuntimeError):
+    def __init__(self, message: str, *, http_status: str = "502", code: str = "UNAVAILABLE") -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.code = code
+
+
+def _parse_cookie_file(path: Path) -> dict[str, str]:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return {}
+    cookies: dict[str, str] = {}
+    for item in raw.replace("\n", ";").split(";"):
+        name, sep, value = item.strip().partition("=")
+        if sep and name:
+            cookies[name.strip()] = value.strip()
+    return cookies
+
+
+class WebApiBackend:
+    def __init__(self, agx_home: str | Path) -> None:
+        self.home = Path(agx_home).expanduser()
+        self.cookie_file = self.home / "cookie.txt"
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._loop.run_forever, name="agx-webapi", daemon=True)
+        self._thread.start()
+        self._client: Any = None
+        self._client_cookie_mtime = 0.0
+        self._own_write_mtime = 0.0
+        self._init_lock: asyncio.Lock | None = None
+        self.last_init_error = ""
+        self.impersonation = ""
+        # Pace each account like one person using Gemini. Antigravity's web search sends one
+        # small request per query, sometimes dozens at once; a burst like that got an account
+        # refused (Gemini code 1095) for hours.
+        self._concurrency = max(1, int(os.environ.get("AGX_WEBAPI_CONCURRENCY", "2") or 2))
+        self._helper_spacing = float(os.environ.get("AGX_WEBAPI_HELPER_SPACING", "8") or 8)
+        self._slots: asyncio.Semaphore | None = None
+        self._helper_lock: asyncio.Lock | None = None
+        self._last_helper_start = 0.0
+
+    # ------------------------------------------------------------------ client
+    async def _ensure_client(self) -> Any:
+        if self._init_lock is None:
+            self._init_lock = asyncio.Lock()
+        async with self._init_lock:
+            try:
+                mtime = self.cookie_file.stat().st_mtime
+            except OSError as exc:
+                raise WebApiError(
+                    "Gemini Web is signed out for this account (no cookie.txt). Sign in with Google.",
+                    http_status="401",
+                    code="UNAUTHENTICATED",
+                ) from exc
+            # A new sign-in or refresh wrote fresh cookies: start over with them.
+            changed_outside = mtime != self._client_cookie_mtime and mtime != self._own_write_mtime
+            if self._client is not None and not changed_outside:
+                return self._client
+            if self._client is not None:
+                try:
+                    await self._client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._client = None
+            cookies = _parse_cookie_file(self.cookie_file)
+            if not cookies.get("__Secure-1PSID"):
+                raise WebApiError(
+                    "Gemini Web is signed out for this account. Sign in with Google.",
+                    http_status="401",
+                    code="UNAUTHENTICATED",
+                )
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                if not self.impersonation:
+                    self.impersonation = await asyncio.to_thread(pick_impersonation)
+                client = GeminiClient(cookies.get("__Secure-1PSID"), cookies.get("__Secure-1PSIDTS"))
+                client.cookies = cookies
+                try:
+                    # Opening the session is a handful of short requests. A connection this network
+                    # drops silently would otherwise wait out the full request timeout on each.
+                    await asyncio.wait_for(
+                        client.init(
+                            impersonate=self.impersonation,
+                            # Also the longest silence tolerated while the model thinks; after it the
+                            # library reconnects and reads the finished turn from the conversation.
+                            timeout=450,
+                            auto_close=False,
+                            auto_refresh=True,
+                            refresh_interval=540,
+                            watchdog_timeout=120,
+                            verbose=False,
+                        ),
+                        timeout=75,
+                    )
+                    last_exc = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    self.impersonation = ""
+                    try:
+                        await client.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    low = str(exc).lower()
+                    if "auth" in low or "cookie" in low:
+                        break
+            if last_exc is not None:
+                exc = last_exc
+                self.last_init_error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                auth = "auth" in str(exc).lower() or "cookie" in str(exc).lower()
+                raise WebApiError(
+                    f"Could not open the Gemini Web session: {self.last_init_error[:300]}",
+                    http_status="401" if auth else "503",
+                    code="UNAUTHENTICATED" if auth else "UNAVAILABLE",
+                ) from exc
+            self._client = client
+            self._client_cookie_mtime = mtime
+            self.last_init_error = ""
+            return client
+
+    def _persist_rotated_cookies(self) -> None:
+        """Write cookies the client rotated back to cookie.txt so every AGX tool shares them."""
+        client = self._client
+        if client is None:
+            return
+        try:
+            current = _parse_cookie_file(self.cookie_file)
+            jar = client.cookies
+            updated = dict(current)
+            for name in _PERSISTED_COOKIES:
+                value = None
+                try:
+                    value = jar.get(name, domain=".google.com") or jar.get(name)
+                except Exception:  # noqa: BLE001
+                    try:
+                        value = jar.get(name)
+                    except Exception:  # noqa: BLE001
+                        value = None
+                if value:
+                    updated[name] = str(value)
+            if updated == current:
+                return
+            text = "; ".join(f"{k}={v}" for k, v in updated.items()) + "\n"
+            tmp = self.cookie_file.with_suffix(".txt.tmp")
+            tmp.write_text(text, encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.cookie_file)
+            self._own_write_mtime = self.cookie_file.stat().st_mtime
+            self._client_cookie_mtime = self._own_write_mtime
+        except Exception:  # noqa: BLE001
+            pass
+
+    # -------------------------------------------------------------------- turn
+    async def _run(
+        self,
+        prompt: str,
+        model_id: str,
+        effort: str | None,
+        conversation: tuple[str, str, str] | None,
+        on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None,
+        cancel_event: threading.Event | None,
+    ) -> dict[str, Any]:
+        if self._slots is None:
+            self._slots = asyncio.Semaphore(self._concurrency)
+            self._helper_lock = asyncio.Lock()
+        async with self._slots:
+            if conversation is None and len(prompt) < 4000:
+                # A short one-off request (web search, title, summary): keep them spaced out.
+                async with self._helper_lock:
+                    wait = self._last_helper_start + self._helper_spacing - time.monotonic()
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                    self._last_helper_start = time.monotonic()
+            return await self._run_turn(prompt, model_id, effort, conversation, on_frame, cancel_event)
+
+    async def _run_turn(
+        self,
+        prompt: str,
+        model_id: str,
+        effort: str | None,
+        conversation: tuple[str, str, str] | None,
+        on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None,
+        cancel_event: threading.Event | None,
+    ) -> dict[str, Any]:
+        client = await self._ensure_client()
+        chat = ChatSession(client, model=model_id or None)
+        if conversation and conversation[0]:
+            chat.metadata = [conversation[0], conversation[1], conversation[2]]
+        level = thinking_level_number(effort)
+        kwargs: dict[str, Any] = {}
+        if level is not None:
+            # gemini_webapi sends `2 if extended_thinking else 1`; the AGX patch passes the level through.
+            kwargs["extended_thinking"] = level if _LEVEL_PASSTHROUGH else level == 2
+        text = ""
+        thoughts = ""
+        output = None
+        async for output in chat.send_message_stream(prompt, **kwargs):
+            text = output.text or text
+            thoughts = output.thoughts or thoughts
+            if on_frame is not None:
+                on_frame(
+                    {
+                        "phase": "STREAMING",
+                        "text": text,
+                        "thoughts": [thoughts] if thoughts else [],
+                        "conversationId": chat.cid,
+                        "requestId": chat.rid,
+                        "responseId": chat.rcid,
+                    },
+                    {},
+                )
+            if cancel_event is not None and cancel_event.is_set():
+                break
+        self._persist_rotated_cookies()
+        return {
+            "text": text,
+            "thoughts": [thoughts] if thoughts else [],
+            "conversationId": chat.cid or "",
+            "requestId": chat.rid or "",
+            "responseId": chat.rcid or "",
+        }
+
+    def stream_turn(
+        self,
+        prompt: str,
+        *,
+        model_id: str = "",
+        effort: str | None = None,
+        conversation_id: str = "",
+        parent_request_id: str = "",
+        parent_response_id: str = "",
+        timeout: float = 600,
+        on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Runs one turn; returns the `agx_cli.stream_gemini_turn` result shape."""
+        t0 = time.monotonic()
+        conversation = (
+            (conversation_id, parent_request_id, parent_response_id) if conversation_id else None
+        )
+        out = None
+        attempts = 4
+        for attempt in range(attempts):
+            if attempt:
+                time.sleep(min(2.0 * attempt, 6.0))
+            produced = [False]
+
+            def tracked(snap: dict[str, Any], raw: dict[str, Any]) -> None:
+                if snap.get("text"):
+                    produced[0] = True
+                if on_frame is not None:
+                    on_frame(snap, raw)
+
+            future = asyncio.run_coroutine_threadsafe(
+                self._run(prompt, model_id, effort, conversation, tracked, cancel_event), self._loop
+            )
+            remaining = max(30.0, timeout - (time.monotonic() - t0))
+            try:
+                out = future.result(timeout=remaining)
+                break
+            except (WebApiError, TimeoutError):
+                raise_now = True
+            except Exception as exc:  # noqa: BLE001
+                message = f"{type(exc).__name__}: {exc}"
+                # A dropped connection before any answer text: reconnect once on a new client.
+                low = message.lower()
+                transient = (
+                    "connection" in low
+                    or "curl: (" in low
+                    # Gemini's own transient refusals (e.g. code 1095) usually clear on a retry.
+                    or "temporary google service issue" in low
+                    or "silently aborted" in low
+                )
+                # This network drops some connections outright; retry those on a new client.
+                raise_now = not (transient and attempt < attempts - 1 and not produced[0])
+                if not raise_now:
+                    self._client_cookie_mtime = 0.0
+                    self.impersonation = ""
+                    continue
+            if raise_now:
+                break
+        try:
+            if out is None:
+                out = future.result(timeout=0)
+        except WebApiError as exc:
+            return _failure(exc.http_status, exc.code, str(exc), t0)
+        except TimeoutError:
+            future.cancel()
+            return {**_failure("504", "DEADLINE_EXCEEDED", "Gemini Web did not finish in time.", t0), "timed_out": True}
+        except Exception as exc:  # noqa: BLE001
+            message = f"{type(exc).__name__}: {exc}"
+            status, code = _classify(message)
+            if "curl: (" in message.lower() or "connection" in message.lower():
+                self.impersonation = ""
+            if code == "UNAUTHENTICATED" or "curl: (" in message.lower() or "connection" in message.lower():
+                # Cookies were rejected: reload from disk (a refresh may have written new ones).
+                self._client_cookie_mtime = 0.0
+            return _failure(status, code, message[:500], t0)
+        cancelled = bool(cancel_event is not None and cancel_event.is_set())
+        summary = {
+            "text": out["text"],
+            "thoughts": out["thoughts"],
+            "phases": ["ROUTED", "STREAMING", "COMPLETED"],
+            "errors": [],
+            "conversationId": out["conversationId"],
+            "requestId": out["requestId"],
+            "responseId": out["responseId"],
+            "interactive_prompts": [],
+        }
+        return {
+            "ok": True,
+            "http_status": "200",
+            "summary": summary,
+            "elapsed": time.monotonic() - t0,
+            "timed_out": False,
+            "cancelled": cancelled,
+            "channel": "webapi",
+        }
+
+
+def _classify(message: str) -> tuple[str, str]:
+    low = message.lower()
+    if "usagelimit" in low or "usage limit" in low or "quota" in low:
+        return "429", "RESOURCE_EXHAUSTED"
+    if "auth" in low or "cookie" in low or "signed out" in low:
+        return "401", "UNAUTHENTICATED"
+    if "timeout" in low or "timed out" in low:
+        return "504", "DEADLINE_EXCEEDED"
+    if "blocked" in low or "temporarily" in low or "sorry" in low:
+        return "429", "GOOGLE_VERIFICATION_REQUIRED"
+    return "502", "UNAVAILABLE"
+
+
+def _failure(http_status: str, code: str, message: str, t0: float) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "http_status": http_status,
+        "summary": {"errors": [{"code": code, "message": message}], "phases": ["FAILED"]},
+        "elapsed": time.monotonic() - t0,
+        "timed_out": False,
+        "cancelled": False,
+        "stderr_text": message,
+        "channel": "webapi",
+    }
+
+
+def _detect_level_passthrough() -> bool:
+    if not AVAILABLE:
+        return False
+    try:
+        import inspect
+
+        import gemini_webapi.client as wc
+
+        return "AGX_THINKING_LEVEL_PASSTHROUGH" in inspect.getsource(wc)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_LEVEL_PASSTHROUGH = _detect_level_passthrough()
+
+_BACKENDS: dict[str, WebApiBackend] = {}
+_BACKENDS_LOCK = threading.Lock()
+
+
+def backend_for(agx_home: str | Path) -> WebApiBackend | None:
+    """The process-wide backend for an AGX home, or None when gemini_webapi is unavailable."""
+    if not AVAILABLE or os.environ.get("AGX_BACKEND", "").strip().lower() == "bg3":
+        return None
+    key = str(Path(agx_home).expanduser())
+    with _BACKENDS_LOCK:
+        backend = _BACKENDS.get(key)
+        if backend is None:
+            backend = WebApiBackend(key)
+            _BACKENDS[key] = backend
+        return backend
+
+
+def import_error() -> str:
+    return _IMPORT_ERROR

@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "description": "Eight local AGX gateway slots for Gemini Web. Set t3_instance_id and t3_label before running ./google-provider/agx-google.sh connect-t3.",
+  "accounts": [
+    { "slot": 1, "t3_instance_id": "google_1", "email": "REPLACE_ME_1@gmail.com", "agx_home": "~/.config/agx-google-1", "gateway_port": 18080, "opencode_provider": "agx-g1", "t3_label": "Google 1" },
+    { "slot": 2, "t3_instance_id": "google_2", "email": "REPLACE_ME_2@gmail.com", "agx_home": "~/.config/agx-google-2", "gateway_port": 18081, "opencode_provider": "agx-g2", "t3_label": "Google 2" },
+    { "slot": 3, "t3_instance_id": "google_3", "email": "REPLACE_ME_3@gmail.com", "agx_home": "~/.config/agx-google-3", "gateway_port": 18082, "opencode_provider": "agx-g3", "t3_label": "Google 3" },
+    { "slot": 4, "t3_instance_id": "google_4", "email": "REPLACE_ME_4@gmail.com", "agx_home": "~/.config/agx-google-4", "gateway_port": 18083, "opencode_provider": "agx-g4", "t3_label": "Google 4" },
+    { "slot": 5, "t3_instance_id": "google_5", "email": "REPLACE_ME_5@gmail.com", "agx_home": "~/.config/agx-google-5", "gateway_port": 18084, "opencode_provider": "agx-g5", "t3_label": "Google 5" },
+    { "slot": 6, "t3_instance_id": "google_6", "email": "REPLACE_ME_6@gmail.com", "agx_home": "~/.config/agx-google-6", "gateway_port": 18085, "opencode_provider": "agx-g6", "t3_label": "Google 6" },
+    { "slot": 7, "t3_instance_id": "google_7", "email": "REPLACE_ME_7@gmail.com", "agx_home": "~/.config/agx-google-7", "gateway_port": 18086, "opencode_provider": "agx-g7", "t3_label": "Google 7" },
+    { "slot": 8, "t3_instance_id": "google_8", "email": "REPLACE_ME_8@gmail.com", "agx_home": "~/.config/agx-google-8", "gateway_port": 18087, "opencode_provider": "agx-g8", "t3_label": "Google 8" }
+  ]
+}

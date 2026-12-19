@@ -490,6 +490,14 @@ def build_vertex_model_catalog(
     return entries
 
 
+ANTIGRAVITY_WEB_TIERS = (
+    ("gemini-4-carbon", "MODE_CATEGORY_ULTRA"),
+    ("gemini-4-neon", "MODE_CATEGORY_PRO"),
+    ("gemini-4-hydrogen", "MODE_CATEGORY_FAST"),
+    ("gemini-3.6-flash", "MODE_CATEGORY_FLASH_LITE"),
+)
+
+
 def strip_model_resource_prefix(raw_model: str) -> str:
     """从 Vertex/MLDev 资源路径中提取裸模型标识（支持 projects/.../publishers/google/models/{m}）。"""
     m = urllib.parse.unquote((raw_model or "").strip()).strip("/")
@@ -511,8 +519,24 @@ def resolve_vertex_model(
         cleaned = default_model or ga.get_effective_defaults(state)["model"]
     low = re.sub(r"[\s_]+", "-", cleaned.lower())
 
-    # 1. 优先匹配账号实时 available_models 生成的 Vertex slug（保证精准命中账号真实 modeId）
     avail = state.get("available_models", [])
+
+    # 0. T3 Code's Gemini Web instances run Antigravity, which only knows its own model IDs.
+    #    Each stands for one Gemini Web tier; send it to the account's model of that tier.
+    for prefix, category in ANTIGRAVITY_WEB_TIERS:
+        if low == prefix or low.startswith(prefix + "-"):
+            rec = next(
+                (r for r in avail if isinstance(r, dict) and r.get("mode_category") == category),
+                None,
+            ) if isinstance(avail, list) else None
+            if rec:
+                mid = str(rec.get("id") or "").strip()
+                disp = ga.model_display_name_from_record(rec)
+                _, _, resolved_id = ga.resolve_model_spec(mid or disp, "", state)
+                return (mid or disp), resolved_id, (_slugify_model_name(disp) or cleaned)
+            break
+
+    # 1. 优先匹配账号实时 available_models 生成的 Vertex slug（保证精准命中账号真实 modeId）
     if isinstance(avail, list):
         for rec in avail:
             if not isinstance(rec, dict):
@@ -538,6 +562,23 @@ def resolve_vertex_model(
             return cand, resolved_id, canonical
         except ValueError:
             continue
+
+    # 3. Gemini API model names this account does not have (e.g. Antigravity's API-key defaults
+    #    such as gemini-3.1-pro-preview) map to the account's matching tier instead of failing.
+    if low.startswith("gemini-"):
+        if "lite" in low:
+            tier_alias = "gemini-2.5-flash-lite"
+        elif "flash" in low or "hydrogen" in low or "helium" in low:
+            tier_alias = "gemini-2.5-flash"
+        elif "carbon" in low or "ultra" in low or "deep" in low:
+            tier_alias = "gemini-4-carbon"
+        else:
+            tier_alias = "gemini-2.5-pro"
+        if tier_alias != low:
+            try:
+                return resolve_vertex_model(tier_alias, state, default_model)
+            except VertexApiError:
+                pass
 
     catalog = build_vertex_model_catalog(state)
     avail_slugs = [item["baseModelId"] for item in catalog[:10]]
@@ -977,7 +1018,13 @@ def build_usage_metadata(prompt_text: str, answer_text: str, thought_text: str =
 def map_upstream_error_to_vertex(result: dict[str, Any]) -> VertexApiError:
     """将 BG3 上游失败结果映射为标准 Google RPC / Vertex AI 错误。"""
     if result.get("timed_out"):
-        return VertexApiError(504, "DEADLINE_EXCEEDED", "Upstream Gemini Agent request timed out.")
+        wd_detail = str(result.get("stderr_text") or "").strip()
+        wd_msg = (
+            f"Upstream Gemini Agent request timed out ({wd_detail})."
+            if wd_detail
+            else "Upstream Gemini Agent request timed out."
+        )
+        return VertexApiError(504, "DEADLINE_EXCEEDED", wd_msg)
     if result.get("cancelled"):
         return VertexApiError(499, "CANCELLED", "Request was cancelled by client.")
 
@@ -993,6 +1040,10 @@ def map_upstream_error_to_vertex(result: dict[str, Any]) -> VertexApiError:
             return VertexApiError(401, "UNAUTHENTICATED", full_msg)
         if code_str in ("403", "PERMISSION_DENIED"):
             return VertexApiError(403, "PERMISSION_DENIED", full_msg)
+        if code_str in ("4", "504", "DEADLINE_EXCEEDED"):
+            return VertexApiError(504, "DEADLINE_EXCEEDED", full_msg)
+        if code_str in ("14", "503", "UNAVAILABLE"):
+            return VertexApiError(503, "UNAVAILABLE", full_msg)
         if code_str in ("429", "8", "1030", "1037", "1087", "RESOURCE_EXHAUSTED"):
             return VertexApiError(429, "RESOURCE_EXHAUSTED", full_msg)
         return VertexApiError(502, "UNAVAILABLE", full_msg)
@@ -1000,6 +1051,31 @@ def map_upstream_error_to_vertex(result: dict[str, Any]) -> VertexApiError:
     http_status = str(result.get("http_status") or "").strip()
     stderr_text = str(result.get("stderr_text") or "").strip()
     raw_preview = str(result.get("raw_preview") or "").strip()
+    combined_raw = f"{stderr_text}\n{raw_preview}"
+    combined_low = combined_raw.lower()
+    sorry_match = re.search(r"https?://[^\s\"'<>]*google\.com/sorry[^\s\"'<>]*", combined_raw, re.I)
+    compact_src = raw_preview or stderr_text
+    compact_snippet = re.sub(r"\s+", " ", compact_src).strip()[:140]
+    compact_snippet = re.sub(r"(?i)\b(?:cookie|authorization)\s*:\s*[^\s,;]+", "[redacted]", compact_snippet)
+    detail_tag = f"upstream_http={http_status or 'unknown'}"
+    if sorry_match:
+        detail_tag += f", sorry_url={sorry_match.group(0)[:180]}"
+    elif compact_snippet:
+        detail_tag += f", snippet={compact_snippet}"
+    if "google.com/sorry" in combined_low or "/sorry/index" in combined_low:
+        return VertexApiError(
+            429,
+            "GOOGLE_VERIFICATION_REQUIRED",
+            f"Google temporarily flagged requests from this network (google.com/sorry verification gate; {detail_tag}). "
+            "Open https://gemini.google.com in your browser to clear the verification, or switch networks / wait for cooldown before retrying.",
+        )
+    if http_status == "405" or "error 405 (method not allowed)" in combined_low:
+        return VertexApiError(
+            429,
+            "GOOGLE_VERIFICATION_REQUIRED",
+            f"Google rejected the Gemini Web POST request with HTTP 405 (Method Not Allowed; {detail_tag}) — typically triggered when Google's edge WAF/sorry gate intercepts POST traffic or cookies/XSRF are stale. "
+            "Open https://gemini.google.com in your browser to verify your session (or switch networks) and re-sign-in before retrying.",
+        )
     if http_status in ("401",):
         return VertexApiError(401, "UNAUTHENTICATED", f"Upstream HTTP 401: {raw_preview[:240]}")
     if http_status in ("403",):
@@ -1350,6 +1426,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         status_code = 200
         model_label = ""
         action_label = ""
+        error_summary = ""
+        self._last_error_summary = ""
 
         with self.server.stats_lock:
             self.server.total_requests += 1
@@ -1533,12 +1611,14 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
         except mb.ProtocolApiError as exc:
             status_code = exc.http_code
+            error_summary = f"{exc.code or exc.error_type}: {exc.message[:160]}"
             try:
                 self._send_json(exc.http_code, exc.to_payload())
             except (BrokenPipeError, ConnectionResetError):
                 pass
         except VertexApiError as exc:
             status_code = exc.http_code
+            error_summary = f"{exc.rpc_status}: {exc.message[:160]}"
             proto = (route or {}).get("protocol") or "vertex"
             try:
                 if proto in ("openai", "anthropic"):
@@ -1551,8 +1631,10 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 pass
         except (BrokenPipeError, ConnectionResetError):
             status_code = 499
+            error_summary = "CLIENT_DISCONNECTED"
         except Exception as exc:  # noqa: BLE001
             status_code = 500
+            error_summary = f"{type(exc).__name__}: {str(exc)[:160]}"
             proto = (route or {}).get("protocol") or "vertex"
             try:
                 if proto in ("openai", "anthropic"):
@@ -1575,6 +1657,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     "action": action_label,
                     "status": status_code,
                     "elapsed": round(elapsed, 2),
+                    "error": error_summary or getattr(self, "_last_error_summary", ""),
                 })
 
     def _resolve_model_with_suffix(
@@ -1951,7 +2034,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             return 499
 
         if upstream_failed:
-            return map_upstream_error_to_vertex(result).http_code
+            v_err = map_upstream_error_to_vertex(result)
+            self._last_error_summary = f"{v_err.rpc_status}: {v_err.message[:160]}"
+            return v_err.http_code
         return 200
 
     def _prepare_compat_protocol_turn(
@@ -2081,6 +2166,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     "completion_tokens_details": {"reasoning_tokens": t_tok},
                 },
             }
+            if tc_parser.parse_errors:
+                payload["agx_tool_parse_errors"] = tc_parser.parse_errors
             self._send_json(200, payload)
             return 200
 
@@ -2090,14 +2177,23 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         stop_filter = StopSequenceFilter(prep["stop_sequences"])
         tc_parser = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
         cancel_event = threading.Event()
+        stream_done = threading.Event()
+        wire_lock = threading.Lock()
         headers_committed = False
         client_disconnected = False
         emitted_answer_parts: list[str] = []
         emitted_thought_parts: list[str] = []
         next_tool_idx = 0
+        last_wire_activity = time.monotonic()
+        stream_start_ts = last_wire_activity
+        last_upstream_frame_ts = last_wire_activity
+        stream_watchdog_reason = ""
+        is_heavy_effort = str(prep.get("effort") or "").lower() in ("xhigh", "max")
+        max_upstream_idle = 180.0 if is_heavy_effort else 120.0
+        max_stream_wall = 480.0 if is_heavy_effort else 300.0
 
-        def _commit_headers_and_role() -> None:
-            nonlocal headers_committed
+        def _commit_headers_and_role_locked() -> None:
+            nonlocal headers_committed, last_wire_activity
             if headers_committed:
                 return
             self.send_response(200)
@@ -2120,25 +2216,73 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             }
             enc = json.dumps(role_chunk, ensure_ascii=False, separators=(",", ":"))
             self._write_http_chunk(f"data: {enc}\n\n".encode("utf-8"), use_chunked)
+            last_wire_activity = time.monotonic()
 
-        def _emit_delta(delta_obj: dict[str, Any], finish_reason: str | None = None) -> None:
-            nonlocal client_disconnected
-            if client_disconnected:
-                return
-            try:
-                _commit_headers_and_role()
-                chunk_payload = {
-                    "id": chat_id,
-                    "object": "chat.completion.chunk",
-                    "created": created_ts,
-                    "model": canonical_model,
-                    "choices": [{"index": 0, "delta": delta_obj, "finish_reason": finish_reason}],
-                }
-                enc = json.dumps(chunk_payload, ensure_ascii=False, separators=(",", ":"))
-                self._write_http_chunk(f"data: {enc}\n\n".encode("utf-8"), use_chunked)
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                client_disconnected = True
-                cancel_event.set()
+        def _emit_keepalive_if_needed(force: bool = False) -> None:
+            nonlocal client_disconnected, last_wire_activity
+            with wire_lock:
+                if client_disconnected:
+                    return
+                now = time.monotonic()
+                if not force and headers_committed and (now - last_wire_activity) < 3.0:
+                    return
+                if not headers_committed and (now - stream_start_ts) < 10.0:
+                    return
+                try:
+                    _commit_headers_and_role_locked()
+                    self._write_http_chunk(b": keepalive\n\n", use_chunked)
+                    last_wire_activity = time.monotonic()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    client_disconnected = True
+                    cancel_event.set()
+
+        def _keepalive_heartbeat() -> None:
+            nonlocal stream_watchdog_reason
+            while not stream_done.wait(timeout=4.0):
+                if cancel_event.is_set() or client_disconnected:
+                    break
+                now_hb = time.monotonic()
+                if (now_hb - last_upstream_frame_ts) >= max_upstream_idle:
+                    stream_watchdog_reason = (
+                        f"Upstream Gemini stream produced no frames for {int(now_hb - last_upstream_frame_ts)}s"
+                    )
+                    cancel_event.set()
+                    break
+                if (now_hb - stream_start_ts) >= max_stream_wall:
+                    stream_watchdog_reason = (
+                        f"Upstream Gemini stream exceeded {int(max_stream_wall)}s wall-clock deadline"
+                    )
+                    cancel_event.set()
+                    break
+                if (now_hb - last_wire_activity) >= 4.0:
+                    _emit_keepalive_if_needed(force=True)
+
+        def _emit_delta(
+            delta_obj: dict[str, Any],
+            finish_reason: str | None = None,
+            extra_fields: dict[str, Any] | None = None,
+        ) -> None:
+            nonlocal client_disconnected, last_wire_activity
+            with wire_lock:
+                if client_disconnected:
+                    return
+                try:
+                    _commit_headers_and_role_locked()
+                    chunk_payload = {
+                        "id": chat_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": canonical_model,
+                        "choices": [{"index": 0, "delta": delta_obj, "finish_reason": finish_reason}],
+                    }
+                    if extra_fields:
+                        chunk_payload.update(extra_fields)
+                    enc = json.dumps(chunk_payload, ensure_ascii=False, separators=(",", ":"))
+                    self._write_http_chunk(f"data: {enc}\n\n".encode("utf-8"), use_chunked)
+                    last_wire_activity = time.monotonic()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    client_disconnected = True
+                    cancel_event.set()
 
         def _emit_tool_calls(calls: list[dict[str, Any]]) -> None:
             nonlocal next_tool_idx
@@ -2156,13 +2300,18 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 next_tool_idx += 1
 
         def _on_frame(snap: dict[str, Any], _raw: dict[str, Any]) -> None:
+            nonlocal last_upstream_frame_ts
             if cancel_event.is_set():
                 return
+            emitted_any = False
             thought_delta, text_delta = tracker.next_deltas(snap)
+            if thought_delta or text_delta:
+                last_upstream_frame_ts = time.monotonic()
             if thought_delta:
                 emitted_thought_parts.append(thought_delta)
                 if prep["include_thoughts"]:
                     _emit_delta({"reasoning_content": thought_delta})
+                    emitted_any = True
             if text_delta:
                 filtered = stop_filter.push(text_delta)
                 if filtered:
@@ -2170,31 +2319,48 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     if vis_delta:
                         emitted_answer_parts.append(vis_delta)
                         _emit_delta({"content": vis_delta})
+                        emitted_any = True
                     if ready_calls:
                         _emit_tool_calls(ready_calls)
+                        emitted_any = True
                 if stop_filter.stopped:
                     cancel_event.set()
+            if (thought_delta or text_delta) and not emitted_any:
+                _emit_keepalive_if_needed()
 
-        result = ga.stream_gemini_turn(
-            prep["prompt"],
-            state,
-            cookie_str,
-            model=prep["bg3_model"],
-            mode_id=prep["mode_id"],
-            effort=prep["effort"],
-            transport=prep["transport"],
-            feature_mode=prep["feature_mode"],
-            conversation_id=prep["conversation_id"],
-            timeout=self.server.upstream_timeout,
-            allow_unauth=self.server.allow_unauth_upstream,
-            persist_conversation=False,
-            on_frame=_on_frame,
-            cancel_event=cancel_event,
-        )
+        hb_thread = threading.Thread(target=_keepalive_heartbeat, daemon=True)
+        hb_thread.start()
+        try:
+            result = ga.stream_gemini_turn(
+                prep["prompt"],
+                state,
+                cookie_str,
+                model=prep["bg3_model"],
+                mode_id=prep["mode_id"],
+                effort=prep["effort"],
+                transport=prep["transport"],
+                feature_mode=prep["feature_mode"],
+                conversation_id=prep["conversation_id"],
+                timeout=min(int(self.server.upstream_timeout or 150), 150),
+                allow_unauth=self.server.allow_unauth_upstream,
+                persist_conversation=False,
+                on_frame=_on_frame,
+                cancel_event=cancel_event,
+            )
+        finally:
+            stream_done.set()
+            hb_thread.join(timeout=1.0)
 
         if client_disconnected:
             self.close_connection = True
             return 499
+
+        if stream_watchdog_reason:
+            result = dict(result) if isinstance(result, dict) else {}
+            result["timed_out"] = True
+            result["cancelled"] = False
+            result["ok"] = False
+            result["stderr_text"] = stream_watchdog_reason
 
         upstream_failed = self._upstream_failed(result) and not stop_filter.stopped
         if not headers_committed and upstream_failed:
@@ -2242,6 +2408,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if upstream_failed:
             v_err = map_upstream_error_to_vertex(result)
+            self._last_error_summary = f"{v_err.rpc_status}: {v_err.message[:160]}"
             err_chunk = {
                 "error": {
                     "message": v_err.message,
@@ -2263,7 +2430,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             return v_err.http_code
 
         finish_reason = "tool_calls" if tc_parser.all_calls else "stop"
-        _emit_delta({}, finish_reason=finish_reason)
+        extra_finish = {"agx_tool_parse_errors": tc_parser.parse_errors} if tc_parser.parse_errors else None
+        _emit_delta({}, finish_reason=finish_reason, extra_fields=extra_finish)
 
         if prep["include_usage"] and not client_disconnected:
             p_tok = estimate_tokens(prep["prompt"])
@@ -2619,6 +2787,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             _close_reasoning_if_open()
             _close_message_if_open()
             v_err = map_upstream_error_to_vertex(result)
+            self._last_error_summary = f"{v_err.rpc_status}: {v_err.message[:160]}"
             failed_resp = {
                 "id": resp_id,
                 "object": "response",
@@ -2984,6 +3153,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         if upstream_failed:
             _close_active_block()
             v_err = map_upstream_error_to_vertex(result)
+            self._last_error_summary = f"{v_err.rpc_status}: {v_err.message[:160]}"
             _write_sse_event(
                 "error",
                 {
@@ -3582,8 +3752,9 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
         st = int(entry.get("status", 200))
         badge = pal.ok(str(st)) if st < 400 else pal.error(str(st))
         mdl = f" [{entry['model']}]" if entry.get("model") else ""
+        err_note = f" | {entry['error']}" if st >= 400 and entry.get("error") else ""
         print(
-            f"{pal.meta(entry['time'])} {entry['method']} {entry['path']}{mdl} -> {badge} ({entry['elapsed']:.2f}s)",
+            f"{pal.meta(entry['time'])} {entry['method']} {entry['path']}{mdl} -> {badge} ({entry['elapsed']:.2f}s){err_note}",
             flush=True,
         )
 

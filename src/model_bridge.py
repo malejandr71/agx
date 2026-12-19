@@ -527,39 +527,62 @@ def build_tool_protocol_directive(
     return "\n".join(lines)
 
 
-def _parse_single_tool_call_json(
+_JSON_ESCAPE_RE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+
+
+def _repair_invalid_json_escapes(text: str) -> str:
+    return _JSON_ESCAPE_RE.sub(lambda m: m.group(0) if len(m.group(0)) > 1 else r"\\", text)
+
+
+def _try_load_json_object(text: str) -> tuple[Any | None, str]:
+    """Try progressively more tolerant JSON parses for tool-call payloads."""
+    last_err = "empty payload"
+    candidates = [text]
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start and (start > 0 or end < len(text) - 1):
+        candidates.append(text[start : end + 1])
+
+    for cand in candidates:
+        repaired = _repair_invalid_json_escapes(cand)
+        attempts: list[tuple[str, bool]] = [
+            (cand, True),
+            (cand, False),
+            (repaired, False),
+            (re.sub(r",(\s*[}\]])", r"\1", repaired), False),
+        ]
+        for body_text, strict_mode in attempts:
+            try:
+                return json.loads(body_text, strict=strict_mode), ""
+            except json.JSONDecodeError as exc:
+                last_err = f"{exc.msg} (pos {exc.pos})"
+    return None, last_err
+
+
+def _parse_single_tool_call_json_with_error(
     raw_inner: str,
     allowed_names: set[str] | None = None,
-) -> dict[str, Any] | None:
-    """容错解析单个工具调用标签内的 JSON 载荷。"""
+) -> tuple[dict[str, Any] | None, str]:
+    """容错解析单个工具调用标签内的 JSON 载荷，并返回 (call_dict, error_reason)。"""
     cleaned = (raw_inner or "").strip()
     if not cleaned:
-        return None
+        return None, "empty payload"
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json|xml|text)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
         cleaned = cleaned.strip()
+        if not cleaned:
+            return None, "empty fenced payload"
 
-    parsed: Any = None
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end > start:
-            try:
-                parsed = json.loads(cleaned[start : end + 1])
-            except json.JSONDecodeError:
-                return None
-        else:
-            return None
-
+    parsed, parse_err = _try_load_json_object(cleaned)
+    if parsed is None:
+        return None, f"JSONDecodeError: {parse_err}"
     if not isinstance(parsed, dict):
-        return None
+        return None, "expected JSON object"
 
     name = str(parsed.get("name") or parsed.get("tool") or parsed.get("function") or "").strip()
     if not name:
-        return None
+        return None, "missing tool name"
     if allowed_names and name not in allowed_names:
         # 大小写容错修正
         lower_map = {n.lower(): n for n in allowed_names}
@@ -582,10 +605,12 @@ def _parse_single_tool_call_json(
         if not s_arg:
             args_dict = {}
         else:
-            try:
-                loaded_arg = json.loads(s_arg)
-                args_dict = loaded_arg if isinstance(loaded_arg, dict) else {"value": loaded_arg}
-            except json.JSONDecodeError:
+            loaded_arg, _ = _try_load_json_object(s_arg)
+            if isinstance(loaded_arg, dict):
+                args_dict = loaded_arg
+            elif loaded_arg is not None:
+                args_dict = {"value": loaded_arg}
+            else:
                 args_dict = {"raw": raw_args}
     elif raw_args is None:
         args_dict = {}
@@ -599,7 +624,16 @@ def _parse_single_tool_call_json(
         "name": name,
         "arguments": args_dict,
         "arguments_json": args_json,
-    }
+    }, ""
+
+
+def _parse_single_tool_call_json(
+    raw_inner: str,
+    allowed_names: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """容错解析单个工具调用标签内的 JSON 载荷。"""
+    parsed_call, _ = _parse_single_tool_call_json_with_error(raw_inner, allowed_names)
+    return parsed_call
 
 
 _DANGLING_OPEN_FENCE_RE = re.compile(r"(?:^|\n)```(?:[a-zA-Z_]{0,12})?[ \t]*\r?\n?$")
@@ -620,6 +654,7 @@ class StreamingToolCallParser:
         self._emitted_fences = 0
         self._at_line_start = True
         self.all_calls: list[dict[str, Any]] = []
+        self.parse_errors: list[dict[str, str]] = []
 
     @property
     def enabled(self) -> bool:
@@ -710,15 +745,35 @@ class StreamingToolCallParser:
                 break
             else:
                 cidx = self._buf.find(self.close_tag)
-                if cidx != -1:
-                    raw_inner = self._buf[:cidx]
-                    self._buf = self._buf[cidx + len(self.close_tag) :]
+                next_oidx = self._buf.find(self.open_tag)
+                if next_oidx != -1 and (cidx == -1 or next_oidx < cidx):
+                    raw_inner = self._buf[:next_oidx]
+                    self._buf = self._buf[next_oidx:]
                     self._in_tag = False
-                    parsed_call = _parse_single_tool_call_json(raw_inner, self.allowed_names)
+                    parsed_call, err_reason = _parse_single_tool_call_json_with_error(raw_inner, self.allowed_names)
                     if parsed_call is not None:
                         self.all_calls.append(parsed_call)
                         ready_calls.append(parsed_call)
                     else:
+                        self.parse_errors.append({
+                            "reason": f"missing_close_tag: {err_reason}",
+                            "snippet": raw_inner.strip()[:240],
+                        })
+                        self._record_visible(raw_inner, visible_out)
+                    continue
+                if cidx != -1:
+                    raw_inner = self._buf[:cidx]
+                    self._buf = self._buf[cidx + len(self.close_tag) :]
+                    self._in_tag = False
+                    parsed_call, err_reason = _parse_single_tool_call_json_with_error(raw_inner, self.allowed_names)
+                    if parsed_call is not None:
+                        self.all_calls.append(parsed_call)
+                        ready_calls.append(parsed_call)
+                    else:
+                        self.parse_errors.append({
+                            "reason": err_reason,
+                            "snippet": raw_inner.strip()[:240],
+                        })
                         self._record_visible(raw_inner, visible_out)
                     continue
                 break
@@ -742,10 +797,14 @@ class StreamingToolCallParser:
 
         if self._in_tag:
             self._in_tag = False
-            parsed_call = _parse_single_tool_call_json(buf, self.allowed_names)
+            parsed_call, err_reason = _parse_single_tool_call_json_with_error(buf, self.allowed_names)
             if parsed_call is not None:
                 self.all_calls.append(parsed_call)
                 return "", [parsed_call]
+            self.parse_errors.append({
+                "reason": f"unclosed_tag: {err_reason}",
+                "snippet": buf.strip()[:240],
+            })
             return buf, []
         return buf, []
 
@@ -894,6 +953,16 @@ def compile_openai_chat_to_prompt(
         else:
             for label, content_txt in turns:
                 blocks.append(f"[{label}]\n{content_txt}")
+        if tools and nonce and tool_mode != "none" and len(turns) > 1:
+            open_tag, close_tag = make_tool_tags(nonce)
+            tool_names = ", ".join(t["name"] for t in tools[:64])
+            blocks.append(
+                f"[Client Tool Call Protocol — ACTIVE]\n"
+                f"All client tools are LIVE and caller-executed ({tool_names}). "
+                f'To invoke any tool now, emit {open_tag}{{"name":"TOOL_NAME","arguments":{{...}}}}{close_tag} '
+                f"in plain response text (parsed by the caller, NOT native Gemini functions). "
+                f"Never claim these tools are unavailable or undeclared."
+            )
         prompt = "\n\n".join(blocks)
 
     # 解析思考强度与 reasoning_content 开关

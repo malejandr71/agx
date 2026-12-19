@@ -18,6 +18,7 @@ import re
 import selectors
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1276,7 +1277,9 @@ def build_ext_525001261(
     eff_locale = locale or _get_effective_locale()
     eff_tz = timezone or _get_effective_timezone()
     raw = pv(1, 1)
-    if mode_id:
+    # Sending field 5 (mode_id) alongside field 15 (mode_category_num) causes Gemini Web to reject/stall
+    # explicit thinking_level (High/Extra) and tool-calling prompts on accounts with cached modeIds.
+    if mode_id and mode_category_num <= 0:
         raw += ps(5, mode_id)
     raw += ps(7, eff_locale)
     raw += pp(9, _get_effective_capabilities_ids())
@@ -1351,6 +1354,69 @@ DEFAULT_STREAM_TIMEOUT = 600
 STREAM_CONNECT_TIMEOUT = 25
 MAX_STREAM_WALL_TIME = 3600
 
+_DNS_IPV4_CACHE: dict[str, tuple[str, float]] = {}
+_DNS_IPV4_LOCK = threading.Lock()
+_DNS_IPV4_TTL_SECONDS = 1800.0
+_TRANSIENT_CURL_EXIT_CODES = frozenset({6, 7, 28, 35, 52, 56})
+_TRANSIENT_CURL_RETRY_DELAYS = (1.2, 2.5, 4.5)
+
+
+def _resolve_ipv4_cached(url: str) -> str | None:
+    """Resolve URL host to IPv4 and cache for 30m so transient VPN DNS blips can fall back."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host in ("localhost", "127.0.0.1", "::1"):
+            return None
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    except Exception:
+        return None
+
+    now = time.monotonic()
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        for info in infos:
+            ip = str(info[4][0]).strip()
+            if ip:
+                with _DNS_IPV4_LOCK:
+                    _DNS_IPV4_CACHE[host] = (ip, now)
+                return f"{host}:{port}:{ip}"
+    except OSError:
+        pass
+
+    with _DNS_IPV4_LOCK:
+        cached = _DNS_IPV4_CACHE.get(host)
+    if cached is not None:
+        ip, ts = cached
+        if (now - ts) <= _DNS_IPV4_TTL_SECONDS and ip:
+            return f"{host}:{port}:{ip}"
+    return None
+
+
+def _is_transient_curl_error(returncode: int, stderr_text: str) -> bool:
+    """Return True for transient DNS/TLS/TCP transport failures that occurred before a response."""
+    if returncode in _TRANSIENT_CURL_EXIT_CODES:
+        return True
+    err_l = (stderr_text or "").lower()
+    return any(
+        token in err_l
+        for token in (
+            "curl: (6)",
+            "curl: (7)",
+            "curl: (35)",
+            "curl: (52)",
+            "curl: (56)",
+            "could not resolve host",
+            "tls connect error",
+            "ssl_connect",
+            "connection reset by peer",
+            "empty reply from server",
+            "recv failure",
+            "couldn't connect to server",
+            "failed to connect",
+        )
+    )
+
 
 def _build_curl_config(
     url: str,
@@ -1365,6 +1431,9 @@ def _build_curl_config(
     write_out: str | None = None,
     https_only: bool = False,
     max_redirs: int | None = None,
+    force_ipv4: bool = False,
+    http11: bool = False,
+    resolve_entry: str | None = None,
 ) -> str:
     """构造传递给系统 `curl -K` 的安全配置文本（避免 Cookie/XSRF/body 暴露在 ps aux 或触碰 ARG_MAX）。"""
     eff_ua = user_agent or _get_effective_user_agent()
@@ -1396,7 +1465,16 @@ def _build_curl_config(
     for hdr in headers or []:
         lines.append(f'header = "{_curl_cfg_escape(hdr)}"')
     if body_file is not None:
+        # Suppress curl's automatic `Expect: 100-continue` on >1KB POST bodies (causes GFE 405/stalls).
+        if not any(str(h).lower().startswith("expect:") for h in (headers or [])):
+            lines.append('header = "Expect:"')
         lines.append(f'data-binary = "@{_curl_cfg_escape(body_file)}"')
+    if force_ipv4:
+        lines.append("ipv4")
+    if http11:
+        lines.append("http1.1")
+    if resolve_entry:
+        lines.append(f'resolve = "{_curl_cfg_escape(resolve_entry)}"')
     return "\n".join(lines) + "\n"
 
 
@@ -1438,29 +1516,43 @@ def run_curl_request(
             raw_bytes = body.encode("utf-8") if isinstance(body, str) else body
             body_path = str(_write_temp_secret_bytes(Path(tmpdir), "body.bin", raw_bytes))
 
-        cfg_text = _build_curl_config(
-            url=url,
-            method=method,
-            headers=headers,
-            body_file=body_path,
-            follow_redirects=follow_redirects,
-            include_headers=include_headers,
-            connect_timeout=conn_to,
-            max_time=timeout,
-            write_out=write_out,
-            https_only=https_only,
-            max_redirs=max_redirs,
-        )
-        proc = subprocess.run(
-            ["curl", "-sS", "-K", "-"],
-            input=cfg_text.encode("utf-8"),
-            capture_output=True,
-            timeout=timeout + 5,
-        )
-        if proc.returncode != 0:
+        # Passively warm IPv4 cache so transient VPN DNS blips can still connect on retry.
+        _resolve_ipv4_cached(url)
+
+        out = ""
+        max_attempts = 1 + len(_TRANSIENT_CURL_RETRY_DELAYS)
+        for attempt in range(max_attempts):
+            is_retry = attempt > 0
+            cfg_text = _build_curl_config(
+                url=url,
+                method=method,
+                headers=headers,
+                body_file=body_path,
+                follow_redirects=follow_redirects,
+                include_headers=include_headers,
+                connect_timeout=conn_to,
+                max_time=timeout,
+                write_out=write_out,
+                https_only=https_only,
+                max_redirs=max_redirs,
+                force_ipv4=is_retry,
+                http11=is_retry,
+                resolve_entry=_resolve_ipv4_cached(url) if is_retry else None,
+            )
+            proc = subprocess.run(
+                ["curl", "-sS", "-K", "-"],
+                input=cfg_text.encode("utf-8"),
+                capture_output=True,
+                timeout=timeout + 5,
+            )
+            if proc.returncode == 0:
+                out = proc.stdout.decode("utf-8", errors="replace")
+                break
             err = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit code {proc.returncode}"
+            if attempt < len(_TRANSIENT_CURL_RETRY_DELAYS) and _is_transient_curl_error(proc.returncode, err):
+                time.sleep(_TRANSIENT_CURL_RETRY_DELAYS[attempt])
+                continue
             raise RuntimeError(f"curl 执行失败: {err}")
-        out = proc.stdout.decode("utf-8", errors="replace")
 
     if not with_meta:
         return "", "", out
@@ -2160,14 +2252,20 @@ def perform_sync(
         page_url = build_agent_page_url(target_authuser, cand_path)
         if not quiet:
             print(pal.meta(f"[1/3] 正在抓取页面配置 ({page_url})..."), flush=True)
-        page_status, eff_u, raw_html = run_curl_request(
-            url=page_url,
-            method="GET",
-            headers=page_headers,
-            follow_redirects=True,
-            timeout=30,
-            with_meta=True,
-        )
+        try:
+            page_status, eff_u, raw_html = run_curl_request(
+                url=page_url,
+                method="GET",
+                headers=page_headers,
+                follow_redirects=True,
+                max_redirs=10,
+                timeout=30,
+                with_meta=True,
+            )
+        except RuntimeError:
+            if idx_p + 1 < len(candidate_paths):
+                continue
+            raise
         if eff_u:
             eff_host = urllib.parse.urlparse(eff_u).netloc.lower()
             expected_host = urllib.parse.urlparse(_get_origin()).netloc.lower()
@@ -2430,7 +2528,7 @@ def build_graphql_payloads(
     }
     if feature_enum:
         req_obj["userSelectedFeatureMode"] = feature_enum
-    if mode_id:
+    if mode_id and mode_cat_num <= 0:
         req_obj["requestedModeId"] = mode_id
     if mode_cat_enum and mode_cat_enum != "MODE_CATEGORY_UNSPECIFIED":
         req_obj["requestedModeCategory"] = mode_cat_enum
@@ -4714,93 +4812,135 @@ def _stream_http_raw_callback(
         os.chmod(tmpdir, 0o700)
         tdir = Path(tmpdir)
         body_path = _write_temp_secret_bytes(tdir, "body.json", body.encode("utf-8"))
-        cfg_text = _build_curl_config(
-            url=url,
-            method="POST",
-            headers=headers,
-            body_file=str(body_path),
-            connect_timeout=conn_to,
-            max_time=curl_max_time,
-            write_out=f"{marker}%{{http_code}}",
-        )
-        cfg_path = _write_temp_secret_bytes(tdir, "curl.cfg", cfg_text.encode("utf-8"))
+        # Passively warm IPv4 cache so pre-frame DNS/TLS glitches can retry with cached IPv4 + HTTP/1.1.
+        _resolve_ipv4_cached(url)
 
-        proc = subprocess.Popen(
-            ["curl", "-sS", "-N", "-K", str(cfg_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        )
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-        sel = selectors.DefaultSelector()
-        sel.register(fd, selectors.EVENT_READ)
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        parser = GraphQLArrayStreamParser()
         raw_chunks: list[str] = []
         items: list[dict[str, Any]] = []
         saw_terminal = False
         timed_out = False
         cancelled = False
-        idle_deadline = time.monotonic() + idle_timeout + 5
+        stderr_text = ""
 
-        try:
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                    break
-                rem = idle_deadline - time.monotonic()
-                if rem <= 0:
-                    timed_out = True
-                    break
-                sel_timeout = min(0.08, rem)
-                events = sel.select(timeout=sel_timeout)
-                if not events:
-                    if proc.poll() is not None:
+        max_attempts = 1 + len(_TRANSIENT_CURL_RETRY_DELAYS)
+        for attempt in range(max_attempts):
+            is_retry = attempt > 0
+            cfg_text = _build_curl_config(
+                url=url,
+                method="POST",
+                headers=headers,
+                body_file=str(body_path),
+                connect_timeout=conn_to,
+                max_time=curl_max_time,
+                write_out=f"{marker}%{{http_code}}",
+                force_ipv4=is_retry,
+                http11=is_retry,
+                resolve_entry=_resolve_ipv4_cached(url) if is_retry else None,
+            )
+            cfg_path = _write_temp_secret_bytes(tdir, "curl.cfg", cfg_text.encode("utf-8"))
+
+            proc = subprocess.Popen(
+                ["curl", "-sS", "-N", "-K", str(cfg_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
+            sel = selectors.DefaultSelector()
+            sel.register(fd, selectors.EVENT_READ)
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            parser = GraphQLArrayStreamParser()
+            raw_chunks = []
+            items = []
+            saw_terminal = False
+            timed_out = False
+            cancelled = False
+            idle_deadline = time.monotonic() + idle_timeout + 5
+
+            try:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
                         break
-                    continue
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                idle_deadline = time.monotonic() + idle_timeout
-                text = decoder.decode(chunk, final=False)
-                raw_chunks.append(text)
-                for it in parser.push(text):
-                    items.append(it)
-                    snap = extract_frame_snapshot(it)
-                    if snap.get("phase") in TERMINAL_PHASES:
-                        saw_terminal = True
-                    if on_frame is not None and not _is_xsrf_400_frame(it):
-                        on_frame(snap, it)
-                        if cancel_event is not None and cancel_event.is_set():
-                            cancelled = True
+                    rem = idle_deadline - time.monotonic()
+                    if rem <= 0:
+                        timed_out = True
+                        break
+                    sel_timeout = min(0.08, rem)
+                    events = sel.select(timeout=sel_timeout)
+                    if not events:
+                        if proc.poll() is not None:
                             break
-                if cancelled:
-                    break
-            if not cancelled:
-                tail = decoder.decode(b"", final=True)
-                if tail:
-                    raw_chunks.append(tail)
-                    for it in parser.push(tail):
+                        continue
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    idle_deadline = time.monotonic() + idle_timeout
+                    text = decoder.decode(chunk, final=False)
+                    raw_chunks.append(text)
+                    for it in parser.push(text):
                         items.append(it)
                         snap = extract_frame_snapshot(it)
                         if snap.get("phase") in TERMINAL_PHASES:
                             saw_terminal = True
                         if on_frame is not None and not _is_xsrf_400_frame(it):
                             on_frame(snap, it)
-        finally:
-            sel.close()
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
+                            if cancel_event is not None and cancel_event.is_set():
+                                cancelled = True
+                                break
+                    if cancelled:
+                        break
+                if not cancelled:
+                    tail = decoder.decode(b"", final=True)
+                    if tail:
+                        raw_chunks.append(tail)
+                        for it in parser.push(tail):
+                            items.append(it)
+                            snap = extract_frame_snapshot(it)
+                            if snap.get("phase") in TERMINAL_PHASES:
+                                saw_terminal = True
+                            if on_frame is not None and not _is_xsrf_400_frame(it):
+                                on_frame(snap, it)
+            finally:
+                sel.close()
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
 
-        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
-        if proc.returncode == 28 and not cancelled and not saw_terminal:
-            timed_out = True
+            stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+            if proc.returncode == 28 and not cancelled and not saw_terminal:
+                timed_out = True
+
+            # Only retry pre-frame transport failures (no frames emitted and no HTTP status received).
+            attempt_raw = "".join(raw_chunks)
+            attempt_status = ""
+            if marker in attempt_raw:
+                _, _, attempt_status = attempt_raw.rpartition(marker)
+                attempt_status = attempt_status.strip()
+            has_http_response = bool(attempt_status and attempt_status != "000")
+            if (
+                proc.returncode != 0
+                and not items
+                and not cancelled
+                and not saw_terminal
+                and not has_http_response
+                and attempt < len(_TRANSIENT_CURL_RETRY_DELAYS)
+                and _is_transient_curl_error(proc.returncode or 0, stderr_text)
+            ):
+                delay = _TRANSIENT_CURL_RETRY_DELAYS[attempt]
+                if cancel_event is not None:
+                    if cancel_event.wait(delay):
+                        cancelled = True
+                        break
+                else:
+                    time.sleep(delay)
+                continue
+            break
 
     full_raw = "".join(raw_chunks)
     http_status = ""

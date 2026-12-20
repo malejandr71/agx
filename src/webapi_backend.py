@@ -115,6 +115,8 @@ class WebApiBackend:
         self._client: Any = None
         self._client_cookie_mtime = 0.0
         self._own_write_mtime = 0.0
+        # cookie.txt mtime whose session Google reported as signed out; skip re-opening it.
+        self._signed_out_mtime = 0.0
         self._init_lock: asyncio.Lock | None = None
         self.last_init_error = ""
         self.impersonation = ""
@@ -141,6 +143,8 @@ class WebApiBackend:
                     code="UNAUTHENTICATED",
                 ) from exc
             # A new sign-in or refresh wrote fresh cookies: start over with them.
+            if mtime == self._signed_out_mtime:
+                raise WebApiError(SIGNED_OUT_MESSAGE, http_status="401", code="UNAUTHENTICATED")
             changed_outside = mtime != self._client_cookie_mtime and mtime != self._own_write_mtime
             if self._client is not None and not changed_outside:
                 return self._client
@@ -201,6 +205,18 @@ class WebApiBackend:
                     http_status="401" if auth else "503",
                     code="UNAUTHENTICATED" if auth else "UNAVAILABLE",
                 ) from exc
+            # An expired or revoked session still opens, as a signed-out guest that only has Auto.
+            # Requests for the account's models would then fail as "Unknown model name"; report
+            # the sign-out instead, and record it so T3 shows the account as signed out.
+            if _is_signed_out(client):
+                try:
+                    await client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._signed_out_mtime = mtime
+                self.last_init_error = SIGNED_OUT_MESSAGE
+                await asyncio.to_thread(_mark_signed_out)
+                raise WebApiError(SIGNED_OUT_MESSAGE, http_status="401", code="UNAUTHENTICATED")
             self._client = client
             self._client_cookie_mtime = mtime
             self.last_init_error = ""
@@ -404,6 +420,30 @@ class WebApiBackend:
             "cancelled": cancelled,
             "channel": "webapi",
         }
+
+
+SIGNED_OUT_MESSAGE = (
+    "Gemini Web is signed out for this account: Google no longer accepts its saved session. "
+    "Sign in with Google again for this account in T3 Code (Settings > Providers)."
+)
+
+
+def _is_signed_out(client: Any) -> bool:
+    status = getattr(client, "account_status", None)
+    return getattr(status, "name", "") == "UNAUTHENTICATED"
+
+
+def _mark_signed_out() -> None:
+    """Record the sign-out in session_state.json, which T3 reads for the account's status."""
+    try:
+        import agx_cli as ga
+
+        state = ga.load_state()
+        if state.get("logged_in") is not False:
+            state["logged_in"] = False
+            ga.save_state(state)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _classify(message: str) -> tuple[str, str]:

@@ -781,6 +781,10 @@ class StreamingToolCallParser:
         # so it becomes a tool call instead of leaking to the user as text.
         self._lead = ""
         self._lead_done = not allowed_names
+        # Whitespace before the first real text (often blank lines ahead of a tool call) is held
+        # back: sent alone it shows up in the client as an empty assistant message.
+        self._pending_ws = ""
+        self._seen_text = False
 
     @property
     def enabled(self) -> bool:
@@ -793,7 +797,27 @@ class StreamingToolCallParser:
         self._emitted_fences += chunk.count("```")
         self._at_line_start = chunk.endswith("\n")
 
+    def _gate(self, visible: str) -> str:
+        if self._seen_text or not visible:
+            return visible
+        self._pending_ws += visible
+        if not self._pending_ws.strip():
+            return ""
+        self._seen_text = True
+        out, self._pending_ws = self._pending_ws.lstrip("\r\n"), ""
+        return out
+
     def feed(self, delta: str) -> tuple[str, list[dict[str, Any]]]:
+        visible, calls = self._feed(delta)
+        return self._gate(visible), calls
+
+    def flush(self) -> tuple[str, list[dict[str, Any]]]:
+        visible, calls = self._flush()
+        visible = self._gate(visible)
+        self._pending_ws = ""
+        return visible, calls
+
+    def _feed(self, delta: str) -> tuple[str, list[dict[str, Any]]]:
         """推入新增文本分片，返回 `(立即可安全下发的可见文本, 本次闭合解析出的工具调用列表)`。"""
         if not delta:
             return "", []
@@ -913,7 +937,7 @@ class StreamingToolCallParser:
 
         return "".join(visible_out), ready_calls
 
-    def flush(self) -> tuple[str, list[dict[str, Any]]]:
+    def _flush(self) -> tuple[str, list[dict[str, Any]]]:
         """流结束时冲刷残余缓冲区。"""
         if not self._lead_done:
             self._lead_done = True
@@ -923,8 +947,8 @@ class StreamingToolCallParser:
                 self.all_calls.append(bare)
                 return "", [bare]
             if lead:
-                vis, calls = self.feed(lead)
-                rest_vis, rest_calls = self.flush()
+                vis, calls = self._feed(lead)
+                rest_vis, rest_calls = self._flush()
                 return vis + rest_vis, calls + rest_calls
         if not self.enabled or not self._buf:
             rem = self._buf

@@ -16,10 +16,76 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+
+
+# Gemini Web turns every URL it writes into a Markdown link, "[http://x](http://x)", even inside
+# code and tool-call arguments, so commands and file edits written through tools get corrupted
+# (and the model cannot write the plain URL back: every attempt is wrapped again). The Gemini app
+# also adds its own UI markup that no API client renders. Both are undone here.
+_AUTOLINK_RE = re.compile(r"\[([^\[\]\n]{1,2048})\]\((https?://[^\s()]{1,2048})\)")
+_LINK_START_TAIL_RE = re.compile(r"\[[^\[\]\n]{0,2048}(?:\](?:\([^\s()]{0,2048})?)?$")
+_APP_BLOCK_RE = re.compile(r"\n*<ElicitationsGroup\b.*?</ElicitationsGroup>[ \t]*", re.S)
+_APP_IMAGE_RE = re.compile(r"\n*<Image\b[^>]*\bsrc=\"image_agent_tag_[^\"]*\"[^>]*/?>[ \t]*")
+_APP_FOOTER = "This response has been reviewed and confirmed to be 100% correct."
+_APP_TAG_STARTS = ("<ElicitationsGroup", "<Image")
+
+
+def _link_key(value: str) -> str:
+    value = value.strip().lower()
+    for scheme in ("https://", "http://"):
+        if value.startswith(scheme):
+            value = value[len(scheme):]
+            break
+    return value.rstrip("/")
+
+
+def _unwrap_autolink(match: re.Match[str]) -> str:
+    label, href = match.group(1), match.group(2)
+    return label if _link_key(label) == _link_key(href) else match.group(0)
+
+
+def clean_gemini_text(text: str, final: bool = True) -> str:
+    """Removes Gemini Web's automatic URL links and app-only markup.
+
+    For a streaming snapshot (`final=False`) the tail that may still turn into a link or a tag is
+    held back, so every snapshot stays a prefix of the next one.
+    """
+    if not text:
+        return text
+    if not final:
+        cut = len(text)
+        bracket = text.rfind("[")
+        if bracket != -1 and _LINK_START_TAIL_RE.match(text, bracket):
+            cut = bracket
+        angle = text.rfind("<")
+        if angle != -1:
+            tail = text[angle:]
+            if tail.startswith("<ElicitationsGroup") and "</ElicitationsGroup>" not in tail:
+                cut = min(cut, angle)
+            elif any(tag.startswith(tail) or (tail.startswith(tag) and ">" not in tail) for tag in _APP_TAG_STARTS):
+                cut = min(cut, angle)
+        group = text.rfind("<ElicitationsGroup")
+        if group != -1 and "</ElicitationsGroup>" not in text[group:]:
+            cut = min(cut, group)
+        line_start = text.rfind("\n", 0, cut) + 1
+        last_line = text[line_start:cut].strip()
+        if last_line and _APP_FOOTER.startswith(last_line):
+            cut = line_start
+        text = text[:cut]
+    prev = None
+    while prev != text:
+        prev = text
+        text = _AUTOLINK_RE.sub(_unwrap_autolink, text)
+    stripped = _APP_IMAGE_RE.sub("", _APP_BLOCK_RE.sub("", text)).replace(_APP_FOOTER, "")
+    if stripped != text:
+        text = stripped.rstrip() if final else stripped
+    # Trailing whitespace waits for the next text: app markup removed later takes it along.
+    return text if final else text.rstrip()
 
 try:  # pragma: no cover - availability depends on the gateway's interpreter
     from gemini_webapi import GeminiClient
@@ -305,7 +371,7 @@ class WebApiBackend:
                 on_frame(
                     {
                         "phase": "STREAMING",
-                        "text": text,
+                        "text": clean_gemini_text(text, final=False),
                         "thoughts": [thoughts] if thoughts else [],
                         "conversationId": chat.cid,
                         "requestId": chat.rid,
@@ -317,12 +383,28 @@ class WebApiBackend:
                 break
         self._persist_rotated_cookies()
         return {
-            "text": text,
+            "text": clean_gemini_text(text),
             "thoughts": [thoughts] if thoughts else [],
             "conversationId": chat.cid or "",
             "requestId": chat.rid or "",
             "responseId": chat.rcid or "",
         }
+
+    @staticmethod
+    def _await_turn(future: Any, remaining: float, t0: float, any_output: list[bool]) -> Any:
+        """Waits for the turn, giving up once Gemini has sent nothing for the silence budget."""
+        deadline = time.monotonic() + remaining
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError()
+            try:
+                return future.result(timeout=min(5.0, left))
+            except TimeoutError:
+                if future.done():
+                    continue
+                if not any_output[0] and time.monotonic() - t0 > _SILENT_BUDGET_SECONDS:
+                    raise _SilentTurn() from None
 
     def stream_turn(
         self,
@@ -346,6 +428,7 @@ class WebApiBackend:
         # Dropped connections are retried for about 45 s (3 + 6 + 9 + 12 + 15): this network loses
         # gemini.google.com for 10-30 s at a time, and every account fails together while it does.
         attempts = 6
+        any_output = [False]
         for attempt in range(attempts):
             if attempt:
                 time.sleep(min(3.0 * attempt, 15.0))
@@ -354,6 +437,8 @@ class WebApiBackend:
             def tracked(snap: dict[str, Any], raw: dict[str, Any]) -> None:
                 if snap.get("text"):
                     produced[0] = True
+                if snap.get("text") or snap.get("thoughts"):
+                    any_output[0] = True
                 if on_frame is not None:
                     on_frame(snap, raw)
 
@@ -362,8 +447,17 @@ class WebApiBackend:
             )
             remaining = max(30.0, timeout - (time.monotonic() - t0))
             try:
-                out = future.result(timeout=remaining)
+                out = self._await_turn(future, remaining, t0, any_output)
                 break
+            except _SilentTurn:
+                future.cancel()
+                return _failure(
+                    "503",
+                    "UNAVAILABLE",
+                    f"Gemini Web sent nothing for {_SILENT_BUDGET_SECONDS:.0f}s (the request was "
+                    "dropped). Retry the request.",
+                    t0,
+                )
             except (WebApiError, TimeoutError):
                 raise_now = True
             except Exception as exc:  # noqa: BLE001
@@ -378,7 +472,11 @@ class WebApiBackend:
                     or "silently aborted" in low
                 )
                 # This network drops some connections outright; retry those on a new client.
-                raise_now = not (transient and attempt < attempts - 1 and not produced[0])
+                # Past the silence budget a retry would only keep the agent waiting: report it.
+                silent_too_long = not any_output[0] and time.monotonic() - t0 > _SILENT_BUDGET_SECONDS
+                raise_now = not (
+                    transient and attempt < attempts - 1 and not produced[0] and not silent_too_long
+                )
                 if not raise_now:
                     self._client_cookie_mtime = 0.0
                     self.impersonation = ""
@@ -446,6 +544,16 @@ def _mark_signed_out() -> None:
             ga.save_state(state)
     except Exception:  # noqa: BLE001
         pass
+
+
+# Gemini Web sometimes drops a request without a word (often Neon). T3 stops an agent that shows
+# nothing for 15 minutes, so a turn with no thoughts or text after this long is reported as a
+# retryable failure; the gateway then sends Neon to Helium for a while.
+_SILENT_BUDGET_SECONDS = float(os.environ.get("AGX_SILENT_BUDGET_SECONDS", "300") or 300)
+
+
+class _SilentTurn(Exception):
+    pass
 
 
 def _classify(message: str) -> tuple[str, str]:

@@ -993,7 +993,13 @@ def forget_continuation(key: str, session: dict[str, Any]) -> None:
             _CONTINUATIONS.pop(key, None)
 
 
-def continuation_prompt(body: dict[str, Any], covered: int, open_tag: str, close_tag: str) -> str | None:
+def continuation_prompt(
+    body: dict[str, Any],
+    covered: int,
+    open_tag: str,
+    close_tag: str,
+    tool_names: list[str] | None = None,
+) -> str | None:
     """The new transcript items after `covered`, without the model reply Gemini already has."""
     tail = _normalized_contents(body)[covered:]
     # Skip the reply Gemini already has. Tool results are the caller's input even when the
@@ -1011,6 +1017,19 @@ def continuation_prompt(body: dict[str, Any], covered: int, open_tag: str, close
     if open_tag and close_tag:
         lead += f" Call client tools with the same {open_tag}...{close_tag} envelopes as before."
     lead += "]"
+    if open_tag and close_tag and tool_names:
+        # Gemini Web stops seeing the first message of a long conversation, where the tool
+        # protocol was, and then answers from its own app tools (connected MCP apps, code
+        # execution) as if the caller's tools did not exist. Name them again every turn.
+        names = ", ".join(tool_names[:200])
+        lead += (
+            "\n[Client tools: you are working on the caller's machine through these tools, which "
+            "are all available right now: " + names + ". Use them for files, commands and "
+            "delegation; your own Gemini app tools and connectors are not the caller's tools. "
+            "Never say these client tools are unavailable. When the caller asks you to continue, "
+            "keep calling tools until the work is done or truly blocked; do not stop to recap "
+            "progress or offer a menu of next steps.]"
+        )
     return f"{lead}\n\n{text}"
 
 
@@ -2034,7 +2053,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         if session is not None and (not v_tools or session.get("nonce")):
             tool_nonce = str(session.get("nonce") or "") if v_tools else ""
             open_tag, close_tag = mb.make_tool_tags(tool_nonce)
-            prompt = continuation_prompt(body, covered, open_tag, close_tag)
+            prompt = continuation_prompt(
+                body, covered, open_tag, close_tag, [t["name"] for t in v_tools] if v_tools else None
+            )
         if prompt is None:
             session = None
             tool_nonce = mb.new_tool_call_nonce() if v_tools else ""

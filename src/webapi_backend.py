@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -194,6 +195,126 @@ class WebApiBackend:
         self._slots: asyncio.Semaphore | None = None
         self._helper_lock: asyncio.Lock | None = None
         self._last_helper_start = 0.0
+        self._quota_checked = 0.0
+        self._quota_client: Any = None
+        self._usage_cache: tuple[float, dict[str, Any]] | None = None
+
+    # ------------------------------------------------------------------- quota
+    async def _exhausted_quota(self, action_id: int) -> dict[str, Any] | None:
+        """The account's quota bucket for `action_id` (4 = Gemini Pro) when it is used up."""
+        client = await self._ensure_client()
+        now = time.monotonic()
+        if client is not self._quota_client or now - self._quota_checked > _QUOTA_REFRESH_SECONDS:
+            self._quota_client = client
+            self._quota_checked = now
+            try:
+                await client._fetch_quota()
+            except Exception:  # noqa: BLE001 - keep the last known values
+                pass
+        for key, quota in dict(getattr(client, "_quotas", {}) or {}).items():
+            if key in ("extra", "usage_info") or not isinstance(quota, dict):
+                continue
+            if quota.get("action_id") != action_id:
+                continue
+            usage = quota.get("usage_percentage")
+            total, remaining = quota.get("total"), quota.get("remaining")
+            used_up = (isinstance(usage, (int, float)) and usage >= 100) or (
+                isinstance(total, int) and total > 0 and remaining == 0
+            )
+            reset = quota.get("reset_time")
+            if used_up and (not reset or reset > time.time()):
+                return quota
+        return None
+
+    async def _usage(self) -> dict[str, Any]:
+        client = await self._ensure_client()
+        for fetch in ("_fetch_usage_info", "_fetch_quota"):
+            try:
+                await getattr(client, fetch)()
+            except Exception:  # noqa: BLE001 - report what is known
+                pass
+        self._quota_client = client
+        self._quota_checked = time.monotonic()
+        info = dict(getattr(client, "_usage_info", {}) or {})
+        windows = []
+        for key, mins in (("current_5h", 300), ("weekly", 7 * 24 * 60)):
+            metric = info.get(key)
+            if not isinstance(metric, dict):
+                continue
+            level = metric.get("usage_level")
+            windows.append({
+                "id": key,
+                "windowMinutes": mins,
+                "usedPercent": round(float(level) * 100, 1) if isinstance(level, (int, float)) else None,
+                "resetsAt": metric.get("reset_at"),
+            })
+        buckets = []
+        labels = {4: "Gemini Pro", 11: "Gemini Flash", 15: "Gemini Flash Thinking"}
+        for key, quota in dict(getattr(client, "_quotas", {}) or {}).items():
+            if key in ("extra", "usage_info") or not isinstance(quota, dict):
+                continue
+            total, remaining = quota.get("total"), quota.get("remaining")
+            reset = quota.get("reset_time")
+            buckets.append({
+                "id": key,
+                "label": labels.get(quota.get("action_id"), str(quota.get("label") or key)),
+                "actionId": quota.get("action_id"),
+                "total": total,
+                "remaining": remaining,
+                "usedPercent": round(100 * (1 - remaining / total), 1)
+                if isinstance(total, (int, float)) and total > 0 and isinstance(remaining, (int, float))
+                else quota.get("usage_percentage"),
+                "resetsAt": datetime.fromtimestamp(float(reset)).astimezone().isoformat() if reset else None,
+            })
+        tier = info.get("tier") if isinstance(info.get("tier"), dict) else {}
+        return {
+            "checkedAt": datetime.now().astimezone().isoformat(),
+            "tier": tier.get("label"),
+            "windows": windows,
+            "buckets": buckets,
+        }
+
+    def usage_snapshot(self) -> dict[str, Any]:
+        """The account's usage windows and quota buckets; cached for a minute."""
+        cached = self._usage_cache
+        if cached is not None and time.monotonic() - cached[0] < 60:
+            return cached[1]
+        try:
+            snap = asyncio.run_coroutine_threadsafe(self._usage(), self._loop).result(timeout=45)
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"{type(exc).__name__}: {exc}"[:300], "windows": [], "buckets": []}
+        self._usage_cache = (time.monotonic(), snap)
+        return snap
+
+    def pro_quota_error(self) -> dict[str, Any] | None:
+        """A 429 result when this account's Gemini Pro quota is used up, else None.
+
+        Past the limit Gemini Web keeps answering Pro requests with a weaker model under the same
+        name, which an agent cannot work with, so the request is refused with the reset time.
+        """
+        t0 = time.monotonic()
+        try:
+            quota = asyncio.run_coroutine_threadsafe(self._exhausted_quota(4), self._loop).result(timeout=40)
+        except Exception:  # noqa: BLE001 - never block a request on the quota check itself
+            return None
+        if not quota:
+            return None
+        when = ""
+        if quota.get("reset_time"):
+            try:
+                when = " until " + time.strftime("%H:%M", time.localtime(float(quota["reset_time"])))
+            except (TypeError, ValueError, OverflowError):
+                when = ""
+        result = _failure(
+            "429",
+            "RESOURCE_EXHAUSTED",
+            f"This Gemini Web account has used its Gemini Pro (Neon) quota{when}. Past the limit "
+            "Gemini answers with a weaker model, so the gateway stops instead. Switch this thread "
+            "to another Gemini Web account, or wait for the reset.",
+            t0,
+        )
+        result["quota_exhausted"] = True
+        return result
 
     # ------------------------------------------------------------------ client
     async def _ensure_client(self) -> Any:
@@ -549,6 +670,7 @@ def _mark_signed_out() -> None:
 # Gemini Web sometimes drops a request without a word (often Neon). T3 stops an agent that shows
 # nothing for 15 minutes, so a turn with no thoughts or text after this long is reported as a
 # retryable failure; the gateway then sends Neon to Helium for a while.
+_QUOTA_REFRESH_SECONDS = float(os.environ.get("AGX_QUOTA_REFRESH_SECONDS", "120") or 120)
 _SILENT_BUDGET_SECONDS = float(os.environ.get("AGX_SILENT_BUDGET_SECONDS", "300") or 300)
 
 

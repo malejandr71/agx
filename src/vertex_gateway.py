@@ -1044,6 +1044,15 @@ def _upstream_stream_turn(prompt: str, state: dict[str, Any], cookie_str: str, *
     if backend is None:
         return ga.stream_gemini_turn(prompt, state, cookie_str, **kwargs)
     model_id = str(kwargs.get("mode_id") or "")
+    pro_ids = {
+        str(rec.get("id") or "")
+        for rec in (state.get("available_models") or [])
+        if isinstance(rec, dict) and rec.get("mode_category") == "MODE_CATEGORY_PRO"
+    }
+    if model_id and model_id in pro_ids:
+        refused = backend.pro_quota_error()
+        if refused is not None:
+            return refused
     result = backend.stream_turn(
         prompt,
         model_id=model_id,
@@ -1056,11 +1065,6 @@ def _upstream_stream_turn(prompt: str, state: dict[str, Any], cookie_str: str, *
         cancel_event=kwargs.get("cancel_event"),
     )
     if not result.get("ok") and not result.get("cancelled") and model_id:
-        pro_ids = {
-            str(rec.get("id") or "")
-            for rec in (state.get("available_models") or [])
-            if isinstance(rec, dict) and rec.get("mode_category") == "MODE_CATEGORY_PRO"
-        }
         if model_id in pro_ids:
             # Neon failing outright (e.g. Gemini code 1095): the agent's retry goes to Helium.
             start_pro_cooldown()
@@ -1405,6 +1409,9 @@ def parse_vertex_route(raw_path: str) -> dict[str, Any] | None:
 
     if path in ("", "/", "/health", "/healthz"):
         return {"kind": "health", "path": path, "protocol": "vertex"}
+
+    if path == "/agx/usage":
+        return {"kind": "agx_usage", "path": path, "protocol": "vertex"}
 
     if path in ("/v1/chat/completions", "/chat/completions"):
         return {"kind": "openai_chat_completions", "path": path, "protocol": "openai"}
@@ -1782,6 +1789,15 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             # 所有业务端点强制 API Key 鉴权
             self._check_auth(query_params, cfg)
             cookie_str, state = self.server.runtime_store.get_auth_and_state()
+
+            if kind == "agx_usage":
+                # The account's Gemini Web usage, as Gemini's own usage page shows it.
+                action_label = "usage"
+                backend = webapi_backend.backend_for(ga.BASE_DIR)
+                if backend is None:
+                    raise VertexApiError(501, "UNIMPLEMENTED", "Usage needs the gemini_webapi backend.")
+                self._send_json(200, backend.usage_snapshot())
+                return
 
             if kind == "openai_chat_completions":
                 if method != "POST":

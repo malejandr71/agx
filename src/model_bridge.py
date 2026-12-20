@@ -763,6 +763,116 @@ _PARTIAL_TAIL_FENCE_RE = re.compile(r"(?:^|\n)`{1,3}(?:[a-zA-Z_]{0,12})?[ \t]*\r
 _LEADING_CLOSE_FENCE_RE = re.compile(r"^[ \t]*\r?\n?```[ \t]*\r?\n?")
 
 
+def _json_object_end(text: str) -> int | None:
+    """Index just past the JSON object that starts at text[0] ('{'), or None while it is open."""
+    depth = 0
+    in_str = False
+    esc = False
+    for i, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
+
+
+_LINE_BRACE_RE = re.compile(r"(?m)^[ \t]*\{")
+_BARE_CALL_MAX_CHARS = 2_000_000
+
+
+class _BareCallExtractor:
+    """Turns bare `{"name": <tool>, "arguments": {...}}` lines in visible text into tool calls.
+
+    Gemini Web sometimes drops the envelope tags in the middle of a reply (after some text or
+    after an enveloped call) and writes the call as plain JSON on its own line. Only whole JSON
+    objects that start a line outside code fences and name a known client tool are taken.
+    """
+
+    def __init__(self, allowed_names: set[str] | None) -> None:
+        self.allowed_names = allowed_names
+        self.buf = ""
+        self.holding = False
+        self.line_start = True
+        self.fences = 0
+
+    def _emit(self, chunk: str, out: list[str]) -> None:
+        if chunk:
+            out.append(chunk)
+            self.fences += chunk.count("```")
+            self.line_start = chunk.endswith("\n")
+
+    def process(self, text: str, final: bool = False) -> tuple[str, list[dict[str, Any]]]:
+        if not self.allowed_names:
+            return text, []
+        self.buf += text
+        out: list[str] = []
+        calls: list[dict[str, Any]] = []
+        while self.buf:
+            if self.holding:
+                end = _json_object_end(self.buf)
+                if end is None:
+                    if final or len(self.buf) > _BARE_CALL_MAX_CHARS or not _may_be_bare_tool_call(self.buf[:200]):
+                        self.holding = False
+                        self._emit(self.buf, out)
+                        self.buf = ""
+                    break
+                cand, rest = self.buf[:end], self.buf[end:]
+                self.holding = False
+                call = parse_bare_tool_call(cand, self.allowed_names)
+                if call is not None:
+                    calls.append(call)
+                    self.buf = rest[1:] if rest.startswith("\n") else rest
+                    self.line_start = True
+                else:
+                    self._emit(cand, out)
+                    self.buf = rest
+                continue
+            m = None
+            pos = 0
+            while True:
+                m = _LINE_BRACE_RE.search(self.buf, pos)
+                if m is None or m.start() > 0 or self.line_start:
+                    break
+                pos = m.start() + 1
+            if m is not None and self.fences % 2 == 0:
+                before = self.buf[: m.start()]
+                if self.fences % 2 == 0 and before.count("```") % 2 == 0:
+                    brace = m.end() - 1
+                    self._emit(before + self.buf[m.start() : brace], out)
+                    self.buf = self.buf[brace:]
+                    if _may_be_bare_tool_call(self.buf):
+                        self.holding = True
+                        continue
+                    self._emit(self.buf[:1], out)
+                    self.buf = self.buf[1:]
+                    continue
+            # No candidate: keep a trailing blank partial line, the next text may start one.
+            nl = self.buf.rfind("\n")
+            tail = self.buf[nl + 1 :] if nl != -1 else self.buf
+            if not final and not tail.strip() and (nl != -1 or self.line_start):
+                head = self.buf[: len(self.buf) - len(tail)]
+                self._emit(head, out)
+                self.buf = tail
+                if head:
+                    self.line_start = head.endswith("\n")
+            else:
+                self._emit(self.buf, out)
+                self.buf = ""
+            break
+        return "".join(out), calls
+
+
 class StreamingToolCallParser:
     """零泄漏增量流式工具调用解析器（支持任意 1 字节分片边界截断与并发多工具调用）。"""
 
@@ -785,6 +895,7 @@ class StreamingToolCallParser:
         # back: sent alone it shows up in the client as an empty assistant message.
         self._pending_ws = ""
         self._seen_text = False
+        self._bare = _BareCallExtractor(allowed_names)
 
     @property
     def enabled(self) -> bool:
@@ -807,15 +918,24 @@ class StreamingToolCallParser:
         out, self._pending_ws = self._pending_ws.lstrip("\r\n"), ""
         return out
 
+    def _extract_bare(self, visible: str, final: bool) -> tuple[str, list[dict[str, Any]]]:
+        if not self.enabled:
+            return visible, []
+        visible, bare = self._bare.process(visible, final=final)
+        self.all_calls.extend(bare)
+        return visible, bare
+
     def feed(self, delta: str) -> tuple[str, list[dict[str, Any]]]:
         visible, calls = self._feed(delta)
-        return self._gate(visible), calls
+        visible, bare = self._extract_bare(visible, final=False)
+        return self._gate(visible), calls + bare
 
     def flush(self) -> tuple[str, list[dict[str, Any]]]:
         visible, calls = self._flush()
+        visible, bare = self._extract_bare(visible, final=True)
         visible = self._gate(visible)
         self._pending_ws = ""
-        return visible, calls
+        return visible, calls + bare
 
     def _feed(self, delta: str) -> tuple[str, list[dict[str, Any]]]:
         """推入新增文本分片，返回 `(立即可安全下发的可见文本, 本次闭合解析出的工具调用列表)`。"""

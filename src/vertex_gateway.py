@@ -843,6 +843,10 @@ def is_gemini_canned_failure(text: str) -> bool:
 def empty_output_error(summary: dict[str, Any], prep: dict[str, Any] | None = None) -> "VertexApiError":
     if prep is not None and prep.get("pro_requested"):
         start_pro_cooldown()
+    # A Gemini conversation that answered with its generic error keeps answering that way, so
+    # the retry starts a new conversation with the whole transcript instead of continuing it.
+    if prep is not None and prep.get("session") is not None:
+        forget_continuation(str(prep.get("session_key") or ""), prep["session"])
     phases = summary.get("phases") or []
     text = str(summary.get("text") or "").strip()
     reason = (
@@ -974,6 +978,19 @@ def record_continuation(
         _CONTINUATIONS[key] = recs[-_CONTINUATION_MAX_PER_KEY:]
         while len(_CONTINUATIONS) > _CONTINUATION_MAX_KEYS:
             _CONTINUATIONS.popitem(last=False)
+
+
+def forget_continuation(key: str, session: dict[str, Any]) -> None:
+    conv = session.get("conversation_id")
+    with _CONTINUATION_LOCK:
+        recs = _CONTINUATIONS.get(key)
+        if not recs:
+            return
+        kept = [r for r in recs if r.get("conversation_id") != conv]
+        if kept:
+            _CONTINUATIONS[key] = kept
+        else:
+            _CONTINUATIONS.pop(key, None)
 
 
 def continuation_prompt(body: dict[str, Any], covered: int, open_tag: str, close_tag: str) -> str | None:

@@ -343,10 +343,12 @@ class WebApiBackend:
             (conversation_id, parent_request_id, parent_response_id) if conversation_id else None
         )
         out = None
-        attempts = 4
+        # Dropped connections are retried for about 45 s (3 + 6 + 9 + 12 + 15): this network loses
+        # gemini.google.com for 10-30 s at a time, and every account fails together while it does.
+        attempts = 6
         for attempt in range(attempts):
             if attempt:
-                time.sleep(min(2.0 * attempt, 6.0))
+                time.sleep(min(3.0 * attempt, 15.0))
             produced = [False]
 
             def tracked(snap: dict[str, Any], raw: dict[str, Any]) -> None:

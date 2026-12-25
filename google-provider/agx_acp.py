@@ -51,6 +51,8 @@ RETRY_REQUEST_SPACING_SEC = 6.0
 MAX_REQUESTS_PER_MINUTE = 8
 MODEL_TIER_COOLDOWN_SEC = 300.0
 IP_GATE_COOLDOWN_SEC = 120.0
+# The gateway can wait 148 seconds before emitting response headers or its final error.
+GATEWAY_RESPONSE_HEADER_TIMEOUT_SEC = 155.0
 
 AUTH_METHOD_BROWSER = "google-browser-signin"
 AUTH_METHOD_FRESH = "google-browser-fresh"
@@ -5711,8 +5713,14 @@ class Agent:
 
         def send_request(conn: http.client.HTTPConnection) -> http.client.HTTPResponse:
             conn.request("POST", "/v1/chat/completions", body=body_json.encode("utf-8"), headers=headers)
-            turn.stream_socket = conn.sock
-            return conn.getresponse()
+            stream_socket = conn.sock
+            turn.stream_socket = stream_socket
+            if stream_socket is not None:
+                stream_socket.settimeout(max(socket_timeout, GATEWAY_RESPONSE_HEADER_TIMEOUT_SEC))
+            response = conn.getresponse()
+            if stream_socket is not None:
+                stream_socket.settimeout(socket_timeout)
+            return response
 
         _wait_for_ip_pacing(turn, step=step, is_retry=is_retry)
         if turn.cancelled.is_set():
@@ -6383,8 +6391,7 @@ class Agent:
                     return "cancelled"
 
                 has_more_or_backups = (idx < len(attempts)) or (not backups_loaded and use_tools)
-                # vertex_gateway.py emits SSE `: keepalive` every 4s while Google is actively streaming,
-                # so 90s/60s of total wire silence only fires on a genuine dead upstream freeze.
+                # These socket timeouts apply to streaming after the gateway sends headers.
                 cand_timeout = 90.0 if idx == 1 else 60.0
                 if idx > 1:
                     reset_conn(cand_account, timeout_sec=cand_timeout)

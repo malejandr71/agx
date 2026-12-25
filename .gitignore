@@ -37,3 +37,7 @@ google-provider/accounts.json
 *.bak
 *.bak-*
 __pycache__/
+
+# Runtime deps (restored by t3code-doctor)
+botguard-node/node_modules/
+google-provider/accounts.json.bak*

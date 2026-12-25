@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import contextlib
 import copy
 import datetime
 import hashlib
@@ -22,6 +23,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -616,34 +618,73 @@ _BASE64_RUN_RE = re.compile(r"^[A-Za-z0-9+/=\s_-]+$")
 
 def binary_attachment_note(mime: str, b64_len: int) -> str:
     size_mb = b64_len * 3 / 4 / (1024 * 1024)
-    return (
-        f"[Binary attachment {mime or 'unknown type'}, {size_mb:.1f} MB: Gemini Web through this "
-        "gateway receives text only, so its content is not included]"
-    )
+    return f"[Earlier binary attachment {mime or 'unknown type'}, {size_mb:.1f} MB (omitted from history)]"
 
 
-def strip_binary_payloads(value: Any) -> Any:
-    """Replace inline media and long base64 strings in tool payloads with a short note."""
+@contextlib.contextmanager
+def _materialize_media_files(attachments: list[dict[str, Any]] | None):
+    """Writes decoded binary attachments to a private 0700 temp dir for gemini_webapi upload."""
+    if not attachments or not webapi_backend.uses_webapi():
+        yield []
+        return
+    tmpdir = tempfile.TemporaryDirectory(prefix="agx-media-")
+    try:
+        os.chmod(tmpdir.name, 0o700)
+        paths: list[str] = []
+        for idx, item in enumerate(attachments, start=1):
+            existing_path = item.get("path")
+            if isinstance(existing_path, str) and existing_path and Path(existing_path).is_file():
+                paths.append(existing_path)
+                continue
+            raw = item.get("data")
+            if not isinstance(raw, (bytes, bytearray)) or not raw:
+                continue
+            fname = str(item.get("filename") or f"attachment_{idx}.bin")
+            target = Path(tmpdir.name) / f"{idx:02d}_{fname}"
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            paths.append(str(target))
+        yield paths
+    finally:
+        tmpdir.cleanup()
+
+
+def strip_binary_payloads(value: Any, *, media: list[dict[str, Any]] | None = None) -> Any:
+    """Extract current-turn inline media for upload, or replace older/oversized base64 with a note."""
     if isinstance(value, dict):
         inline = value.get("inlineData") or value.get("inline_data")
         if isinstance(inline, dict) and isinstance(inline.get("data"), str):
             mime = str(inline.get("mimeType") or inline.get("mime_type") or "")
             if not (mime.startswith("text/") or mime in _TEXT_MIME_TYPES):
+                if media is not None:
+                    entry = mb.add_media_from_base64(media, inline["data"], mime=mime)
+                    if entry is not None:
+                        return {"note": mb.attached_media_placeholder(entry)}
                 return {"note": binary_attachment_note(mime, len(inline["data"]))}
         if isinstance(value.get("data"), str) and (value.get("mimeType") or value.get("mime_type")):
             mime = str(value.get("mimeType") or value.get("mime_type") or "")
             if not (mime.startswith("text/") or mime in _TEXT_MIME_TYPES) and len(value["data"]) > 512:
+                if media is not None:
+                    entry = mb.add_media_from_base64(media, value["data"], mime=mime)
+                    if entry is not None:
+                        return {**{k: v for k, v in value.items() if k != "data"}, "data": mb.attached_media_placeholder(entry)}
                 return {**{k: v for k, v in value.items() if k != "data"}, "data": binary_attachment_note(mime, len(value["data"]))}
-        return {k: strip_binary_payloads(v) for k, v in value.items()}
+        return {k: strip_binary_payloads(v, media=media) for k, v in value.items()}
     if isinstance(value, list):
-        return [strip_binary_payloads(v) for v in value]
+        return [strip_binary_payloads(v, media=media) for v in value]
     if isinstance(value, str) and len(value) > 20_000 and " " not in value[:2000] and _BASE64_RUN_RE.match(value[:4000]):
         return binary_attachment_note("", len(value))
     return value
 
 
-def _extract_parts_text(parts: Any, *, skip_thoughts: bool = True) -> str:
-    """提取 Vertex AI Content.parts 中的文本，兼容 text/* inlineData，显式拒绝二进制媒体防静默丢失。"""
+def _extract_parts_text(
+    parts: Any,
+    *,
+    skip_thoughts: bool = True,
+    media: list[dict[str, Any]] | None = None,
+) -> str:
+    """提取 Vertex AI Content.parts 中的文本，并将当前轮次的二进制媒体提取供 Gemini Web 原生上传。"""
     if isinstance(parts, str):
         return parts
     if not isinstance(parts, list):
@@ -671,13 +712,21 @@ def _extract_parts_text(parts: Any, *, skip_thoughts: bool = True) -> str:
                     raise VertexApiError(400, "INVALID_ARGUMENT", f"Invalid base64 in inlineData: {exc}") from exc
                 chunks.append(f"[Attached {mime}]\n{decoded}")
                 continue
-            chunks.append(binary_attachment_note(mime, len(b64_data)) + "\n")
+            entry = mb.add_media_from_base64(media, b64_data, mime=mime) if media is not None else None
+            if entry is not None:
+                chunks.append(mb.attached_media_placeholder(entry) + "\n")
+            else:
+                chunks.append(binary_attachment_note(mime, len(b64_data)) + "\n")
             continue
         file_data = part.get("fileData") or part.get("file_data")
         if isinstance(file_data, dict):
             uri = str(file_data.get("fileUri") or file_data.get("file_uri") or "").strip()
             mime = str(file_data.get("mimeType") or file_data.get("mime_type") or "").strip()
-            chunks.append(f"[Attached file {mime or 'unknown type'}: {uri or 'no URI'} (not forwarded)]\n")
+            entry = mb.add_media_from_ref(media, uri, mime=mime) if media is not None else None
+            if entry is not None:
+                chunks.append(mb.attached_media_placeholder(entry) + "\n")
+            else:
+                chunks.append(f"[Attached file {mime or 'unknown type'}: {uri or 'no URI'} (not forwarded)]\n")
             continue
         fn_call = part.get("functionCall") or part.get("function_call")
         if isinstance(fn_call, dict):
@@ -687,7 +736,7 @@ def _extract_parts_text(parts: Any, *, skip_thoughts: bool = True) -> str:
         fn_resp = part.get("functionResponse") or part.get("function_response")
         if isinstance(fn_resp, dict):
             sep = "\n" if chunks and not chunks[-1].endswith("\n") else ""
-            chunks.append(f"{sep}[FunctionResponse] {json.dumps(strip_binary_payloads(fn_resp), ensure_ascii=False)}\n")
+            chunks.append(f"{sep}[FunctionResponse] {json.dumps(strip_binary_payloads(fn_resp, media=media), ensure_ascii=False)}\n")
             continue
     return "".join(chunks)
 
@@ -696,8 +745,9 @@ def vertex_contents_to_prompt(
     body: dict[str, Any],
     *,
     tool_directive: str = "",
+    media: list[dict[str, Any]] | None = None,
 ) -> str:
-    """将 Vertex AI 请求体 (systemInstruction + contents + generationConfig + tools) 转换为发往 BG3 的提示词。"""
+    """将 Vertex AI 请求体 (systemInstruction + contents + generationConfig + tools) 转换为发往上游的提示词。"""
     if not isinstance(body, dict):
         raise VertexApiError(400, "INVALID_ARGUMENT", "Request body must be a JSON object.")
 
@@ -724,8 +774,17 @@ def vertex_contents_to_prompt(
             "Request field 'contents' is required and must be a non-empty list.",
         )
 
+    current_turn_start = 0
+    for idx in range(len(contents_list) - 1, -1, -1):
+        c_item = contents_list[idx]
+        if isinstance(c_item, dict):
+            c_role = str(c_item.get("role") or "user").strip().lower()
+            if c_role in ("model", "assistant") and not _has_function_response(c_item):
+                current_turn_start = idx + 1
+                break
+
     turns: list[tuple[str, str]] = []
-    for item in contents_list:
+    for idx, item in enumerate(contents_list):
         if isinstance(item, str):
             txt = item.strip()
             if txt:
@@ -736,7 +795,8 @@ def vertex_contents_to_prompt(
         role = str(item.get("role") or "user").strip().lower()
         if _has_function_response(item):
             role = "tool"  # Antigravity files tool results under the model role
-        text = _extract_parts_text(item.get("parts"), skip_thoughts=True)
+        item_media = media if (media is not None and idx >= current_turn_start) else None
+        text = _extract_parts_text(item.get("parts"), skip_thoughts=True, media=item_media)
         if text:
             turns.append((role, text))
 
@@ -814,35 +874,15 @@ _GEMINI_CANNED_FAILURES = (
 )
 
 
-# When Gemini Web leaves Neon requests unanswered (they never leave the ROUTED phase, or the
-# stream ends mid-thinking), keep the agent working on Helium for a while instead of failing
-# every step.
-_PRO_FALLBACK_MODEL = "gemini-4-hydrogen"
-_PRO_COOLDOWN_SECONDS = float(os.environ.get("AGX_PRO_COOLDOWN_SECONDS", "900") or 900)
-_PRO_COOLDOWN_UNTIL = [0.0]
-
-
-def is_pro_model_name(raw_model: str) -> bool:
-    low = strip_model_resource_prefix(raw_model).lower()
-    return "neon" in low
-
-
-def pro_cooldown_remaining() -> float:
-    return max(0.0, _PRO_COOLDOWN_UNTIL[0] - time.time())
-
-
-def start_pro_cooldown() -> None:
-    _PRO_COOLDOWN_UNTIL[0] = time.time() + _PRO_COOLDOWN_SECONDS
+def _normalized_gemini_reply(text: str) -> str:
+    return " ".join((text or "").replace("\u2019", "'").split()).lower()
 
 
 def is_gemini_canned_failure(text: str) -> bool:
-    norm = " ".join((text or "").replace("\u2019", "'").split()).strip().lower()
-    return norm in _GEMINI_CANNED_FAILURES
+    return _normalized_gemini_reply(text) in _GEMINI_CANNED_FAILURES
 
 
 def empty_output_error(summary: dict[str, Any], prep: dict[str, Any] | None = None) -> "VertexApiError":
-    if prep is not None and prep.get("pro_requested"):
-        start_pro_cooldown()
     # A Gemini conversation that answered with its generic error keeps answering that way, so
     # the retry starts a new conversation with the whole transcript instead of continuing it.
     if prep is not None and prep.get("session") is not None:
@@ -854,8 +894,6 @@ def empty_output_error(summary: dict[str, Any], prep: dict[str, Any] | None = No
         if text
         else f"Gemini Web ended the response without an answer (last phase: {phases[-1] if phases else 'none'})"
     )
-    if prep is not None and prep.get("pro_requested"):
-        reason += f"; Neon goes to Helium for the next {_PRO_COOLDOWN_SECONDS / 60:.0f} minutes"
     return VertexApiError(503, "UNAVAILABLE", f"{reason}. Retry the request.")
 
 
@@ -999,6 +1037,8 @@ def continuation_prompt(
     open_tag: str,
     close_tag: str,
     tool_names: list[str] | None = None,
+    *,
+    media: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """The new transcript items after `covered`, without the model reply Gemini already has."""
     tail = _normalized_contents(body)[covered:]
@@ -1010,12 +1050,16 @@ def continuation_prompt(
         _LAST_MISS[0] = "nothing new after the last reply"
         return None
     try:
-        text = vertex_contents_to_prompt({"contents": tail})
+        text = vertex_contents_to_prompt({"contents": tail}, media=media)
     except VertexApiError:
         return None
     lead = "[Continuation of this conversation: new input from the caller."
     if open_tag and close_tag:
-        lead += f" Call client tools with the same {open_tag}...{close_tag} envelopes as before."
+        lead += (
+            f" Call client tools with the same {open_tag}...{close_tag} envelopes as before."
+            " This is not a new chat: carry on with the task in progress and never greet the"
+            " caller or ask how you can help."
+        )
     lead += "]"
     if open_tag and close_tag and tool_names:
         # Gemini Web stops seeing the first message of a long conversation, where the tool
@@ -1028,9 +1072,25 @@ def continuation_prompt(
             "delegation; your own Gemini app tools and connectors are not the caller's tools. "
             "Never say these client tools are unavailable. When the caller asks you to continue, "
             "keep calling tools until the work is done or truly blocked; do not stop to recap "
-            "progress or offer a menu of next steps.]"
+            "progress or offer a menu of next steps. Never reply with a generic greeting or an "
+            "offer of help such as 'How can I help you?': answer the latest input above by "
+            "calling a client tool or giving the concrete result it asks for.]"
         )
     return f"{lead}\n\n{text}"
+
+
+ROUTER_SINGLE_ATTEMPT_HEADER = "X-AGX-Router-Single-Attempt"
+# Per request-handler thread: set by do_POST for requests the account router sent.
+_REQUEST_CTX = threading.local()
+
+
+def router_single_attempt() -> bool:
+    """True while serving a request the account router sent with X-AGX-Router-Single-Attempt: 1.
+
+    The router owns failover across accounts, so such a turn gets one attempt on the exact
+    requested model and effort and fails fast (503) instead of retrying or downgrading here.
+    """
+    return bool(getattr(_REQUEST_CTX, "single_attempt", False))
 
 
 def _upstream_stream_turn(prompt: str, state: dict[str, Any], cookie_str: str, **kwargs: Any) -> dict[str, Any]:
@@ -1041,33 +1101,60 @@ def _upstream_stream_turn(prompt: str, state: dict[str, Any], cookie_str: str, *
     or when AGX_BACKEND=bg3.
     """
     backend = webapi_backend.backend_for(ga.BASE_DIR)
-    if backend is None:
-        return ga.stream_gemini_turn(prompt, state, cookie_str, **kwargs)
+    on_frame = kwargs.get("on_frame")
+
+    def forward_frame(snap: dict[str, Any], raw: dict[str, Any]) -> None:
+        text = _normalized_gemini_reply(str(snap.get("text") or ""))
+        if text and any(reply.startswith(text) for reply in _GEMINI_CANNED_FAILURES):
+            snap = {**snap, "text": ""}
+        on_frame(snap, raw)
+
+    if on_frame is not None:
+        kwargs["on_frame"] = forward_frame
     model_id = str(kwargs.get("mode_id") or "")
-    pro_ids = {
-        str(rec.get("id") or "")
-        for rec in (state.get("available_models") or [])
-        if isinstance(rec, dict) and rec.get("mode_category") == "MODE_CATEGORY_PRO"
-    }
-    if model_id and model_id in pro_ids:
-        refused = backend.pro_quota_error()
-        if refused is not None:
-            return refused
-    result = backend.stream_turn(
-        prompt,
-        model_id=model_id,
-        effort=str(kwargs.get("effort") or "") or None,
-        conversation_id=str(kwargs.get("conversation_id") or ""),
-        parent_request_id=str(kwargs.get("parent_request_id") or ""),
-        parent_response_id=str(kwargs.get("parent_response_id") or ""),
-        timeout=float(kwargs.get("timeout") or 600),
-        on_frame=kwargs.get("on_frame"),
-        cancel_event=kwargs.get("cancel_event"),
-    )
-    if not result.get("ok") and not result.get("cancelled") and model_id:
-        if model_id in pro_ids:
-            # Neon failing outright (e.g. Gemini code 1095): the agent's retry goes to Helium.
-            start_pro_cooldown()
+    effort = str(kwargs.get("effort") or "").lower()
+    files = kwargs.pop("files", None)
+    if backend is None:
+        result = ga.stream_gemini_turn(prompt, state, cookie_str, **kwargs)
+    else:
+        if not webapi_backend.supports_thinking_effort(effort):
+            raise VertexApiError(
+                400, "INVALID_ARGUMENT",
+                f"Gemini Web does not support effort '{effort}'. Choose low, medium, or high.",
+            )
+        pro_ids = {
+            str(rec.get("id") or "")
+            for rec in (state.get("available_models") or [])
+            if isinstance(rec, dict) and rec.get("mode_category") == "MODE_CATEGORY_PRO"
+        }
+        if model_id and model_id in pro_ids:
+            refused = backend.pro_quota_error()
+            if refused is not None:
+                return refused
+        stream_kwargs: dict[str, Any] = {
+            "model_id": model_id,
+            "effort": effort or None,
+            "conversation_id": str(kwargs.get("conversation_id") or ""),
+            "parent_request_id": str(kwargs.get("parent_request_id") or ""),
+            "parent_response_id": str(kwargs.get("parent_response_id") or ""),
+            "timeout": float(kwargs.get("timeout") or 600),
+            "on_frame": kwargs.get("on_frame"),
+            "cancel_event": kwargs.get("cancel_event"),
+            "max_attempts": 1 if router_single_attempt() else 2,
+        }
+        if files:
+            stream_kwargs["files"] = list(files)
+        result = backend.stream_turn(prompt, **stream_kwargs)
+    summary = result.get("summary") or {}
+    text = str(summary.get("text") or "")
+    if result.get("ok") and not result.get("cancelled") and (not text.strip() or is_gemini_canned_failure(text)):
+        error = empty_output_error(summary)
+        return {
+            **result,
+            "ok": False,
+            "http_status": "503",
+            "summary": {**summary, "text": "", "errors": [{"code": "503", "message": error.message}]},
+        }
     return result
 
 
@@ -1332,6 +1419,8 @@ def build_usage_metadata(prompt_text: str, answer_text: str, thought_text: str =
 
 def map_upstream_error_to_vertex(result: dict[str, Any]) -> VertexApiError:
     """将 BG3 上游失败结果映射为标准 Google RPC / Vertex AI 错误。"""
+    if result.get("quota_exhausted"):
+        return VertexApiError(429, "NEON_QUOTA_EXHAUSTED", str(result["stderr_text"]))
     if result.get("timed_out"):
         wd_detail = str(result.get("stderr_text") or "").strip()
         wd_msg = (
@@ -1350,7 +1439,8 @@ def map_upstream_error_to_vertex(result: dict[str, Any]) -> VertexApiError:
         code_str = ga.format_error_code(first)
         msg = str(first.get("message") or json.dumps(first, ensure_ascii=False))
         hint = ga.error_hint_for_code(code_str)
-        full_msg = f"Upstream BG3 error (code={code_str}): {msg}{hint}"
+        source = "Upstream Gemini Web error" if result.get("channel") == "webapi" else "Upstream BG3 error"
+        full_msg = f"{source} (code={code_str}): {msg}{hint}"
         if code_str in ("1061", "7", "16", "401", "UNAUTHENTICATED"):
             return VertexApiError(401, "UNAUTHENTICATED", full_msg)
         if code_str in ("403", "PERMISSION_DENIED"):
@@ -1616,7 +1706,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "Content-Type, Authorization, x-api-key, api-key, anthropic-version, anthropic-beta, "
             "OpenAI-Beta, OpenAI-Organization, x-goog-api-key, x-goog-api-client, "
             "x-goog-user-project, x-agx-effort, x-agx-transport, "
-            "x-agx-conversation-id",
+            "x-agx-conversation-id, x-agx-router-single-attempt",
         )
 
     def _has_unread_request_body(self) -> bool:
@@ -1735,6 +1825,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         self._dispatch("GET")
 
     def do_POST(self) -> None:  # noqa: N802
+        _REQUEST_CTX.single_attempt = (self.headers.get(ROUTER_SINGLE_ATTEMPT_HEADER) or "").strip() == "1"
         self._dispatch("POST")
 
     def _dispatch(self, method: str) -> None:
@@ -1852,6 +1943,13 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if use_mldev:
                     # 统一兼容 OpenAI (`/v1/models` -> {object:"list", data:[...]}), Anthropic (`data`, `has_more`) 与 Gemini (`models`)
                     payload = mb.build_unified_models_payload(models, state)
+                    if webapi_backend.uses_webapi():
+                        payload["data"] = [
+                            item for item in payload["data"]
+                            if not item["id"].endswith(("-max", "-xhigh", "-deep-think"))
+                        ]
+                        payload["first_id"] = payload["data"][0]["id"] if payload["data"] else ""
+                        payload["last_id"] = payload["data"][-1]["id"] if payload["data"] else ""
                     payload["publisherModels"] = models
                     self._send_json(200, payload)
                 else:
@@ -1998,10 +2096,18 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         state: dict[str, Any],
         default_model: str = "",
     ) -> tuple[str, str, str, str, str]:
-        return mb.split_model_and_effort_suffix(
+        resolved = mb.split_model_and_effort_suffix(
             raw_model,
             lambda cand: resolve_vertex_model(cand, state, default_model=default_model),
         )
+        if "neon" in strip_model_resource_prefix(raw_model or default_model).lower():
+            if not any(
+                rec.get("id") == resolved[1] and rec.get("mode_category") == "MODE_CATEGORY_PRO"
+                for rec in (state.get("available_models") or [])
+                if isinstance(rec, dict)
+            ):
+                raise VertexApiError(404, "NOT_FOUND", "This Gemini Web account does not offer Neon.")
+        return resolved
 
     def _resolve_transport_and_feature(
         self,
@@ -2057,28 +2163,33 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             )
         default_model = self.server.default_model or str(cfg.get("default_model") or "")
         requested_model = str(route["model"])
-        pro_requested = is_pro_model_name(requested_model)
-        pro_fallback = pro_requested and pro_cooldown_remaining() > 0
         bg3_model, mode_id, canonical_model, inferred_effort, _ = self._resolve_model_with_suffix(
-            _PRO_FALLBACK_MODEL if pro_fallback else requested_model, state, default_model
+            requested_model, state, default_model
         )
         v_tools, v_tool_mode, v_forced_tool = mb.normalize_vertex_tools(body)
         session_key, session_digests, session, covered = find_continuation(body)
         prompt = None
         tool_nonce = ""
+        media_attachments: list[dict[str, Any]] = []
         if session is not None and (not v_tools or session.get("nonce")):
             tool_nonce = str(session.get("nonce") or "") if v_tools else ""
             open_tag, close_tag = mb.make_tool_tags(tool_nonce)
             prompt = continuation_prompt(
-                body, covered, open_tag, close_tag, [t["name"] for t in v_tools] if v_tools else None
+                body,
+                covered,
+                open_tag,
+                close_tag,
+                [t["name"] for t in v_tools] if v_tools else None,
+                media=media_attachments,
             )
         if prompt is None:
+            media_attachments.clear()
             session = None
             tool_nonce = mb.new_tool_call_nonce() if v_tools else ""
             tool_directive = mb.build_tool_protocol_directive(
                 v_tools, nonce=tool_nonce, mode=v_tool_mode, forced_name=v_forced_tool
             )
-            prompt = vertex_contents_to_prompt(body, tool_directive=tool_directive)
+            prompt = vertex_contents_to_prompt(body, tool_directive=tool_directive, media=media_attachments)
         elif v_tool_mode == "forced" and v_forced_tool:
             prompt += f'\n\nYou MUST invoke tool "{v_forced_tool}" now.'
         default_effort = inferred_effort or self.server.default_effort or str(cfg.get("default_effort") or "")
@@ -2106,7 +2217,6 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         self._turn_note = (
             ("continued conversation, " if session is not None else f"new conversation ({_LAST_MISS[0]}), ")
             + f"{len(prompt)} prompt chars, {len(session_digests)} items"
-            + (f", Neon unanswered recently: sent to Helium ({pro_cooldown_remaining():.0f}s left)" if pro_fallback else "")
         )
         return {
             "bg3_model": bg3_model,
@@ -2123,10 +2233,10 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "session_key": session_key,
             "session_digests": session_digests,
             "session": session,
-            "pro_requested": pro_requested and not pro_fallback,
             "stop_sequences": stop_sequences,
             "tool_nonce": tool_nonce,
             "allowed_tool_names": {t["name"] for t in v_tools},
+            "media_attachments": media_attachments,
         }
 
     @staticmethod
@@ -2152,23 +2262,27 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
     ) -> int:
         prep = self._prepare_upstream_turn(route, body, cfg, state, cookie_str)
         create_time = _utc_iso_now()
-        result = _upstream_stream_turn(
-            prep["prompt"],
-            state,
-            cookie_str,
-            model=prep["bg3_model"],
-            mode_id=prep["mode_id"],
-            effort=prep["effort"],
-            transport=prep["transport"],
-            feature_mode=prep["feature_mode"],
-            conversation_id=prep["conversation_id"],
-            parent_request_id=prep.get("parent_request_id", ""),
-            parent_response_id=prep.get("parent_response_id", ""),
-            timeout=self.server.upstream_timeout,
-            allow_unauth=self.server.allow_unauth_upstream,
-            persist_conversation=False,
-        )
+        with _materialize_media_files(prep.get("media_attachments")) as media_files:
+            result = _upstream_stream_turn(
+                prep["prompt"],
+                state,
+                cookie_str,
+                model=prep["bg3_model"],
+                mode_id=prep["mode_id"],
+                effort=prep["effort"],
+                transport=prep["transport"],
+                feature_mode=prep["feature_mode"],
+                conversation_id=prep["conversation_id"],
+                parent_request_id=prep.get("parent_request_id", ""),
+                parent_response_id=prep.get("parent_response_id", ""),
+                timeout=self.server.upstream_timeout,
+                allow_unauth=self.server.allow_unauth_upstream,
+                persist_conversation=False,
+                files=media_files,
+            )
         if self._upstream_failed(result):
+            if prep.get("session") is not None:
+                forget_continuation(str(prep.get("session_key") or ""), prep["session"])
             raise map_upstream_error_to_vertex(result)
 
         summary = result["summary"]
@@ -2314,24 +2428,26 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                 )
 
-        result = _upstream_stream_turn(
-            prep["prompt"],
-            state,
-            cookie_str,
-            model=prep["bg3_model"],
-            mode_id=prep["mode_id"],
-            effort=prep["effort"],
-            transport=prep["transport"],
-            feature_mode=prep["feature_mode"],
-            conversation_id=prep["conversation_id"],
-            parent_request_id=prep.get("parent_request_id", ""),
-            parent_response_id=prep.get("parent_response_id", ""),
-            timeout=self.server.upstream_timeout,
-            allow_unauth=self.server.allow_unauth_upstream,
-            persist_conversation=False,
-            on_frame=_on_frame,
-            cancel_event=cancel_event,
-        )
+        with _materialize_media_files(prep.get("media_attachments")) as media_files:
+            result = _upstream_stream_turn(
+                prep["prompt"],
+                state,
+                cookie_str,
+                model=prep["bg3_model"],
+                mode_id=prep["mode_id"],
+                effort=prep["effort"],
+                transport=prep["transport"],
+                feature_mode=prep["feature_mode"],
+                conversation_id=prep["conversation_id"],
+                parent_request_id=prep.get("parent_request_id", ""),
+                parent_response_id=prep.get("parent_response_id", ""),
+                timeout=self.server.upstream_timeout,
+                allow_unauth=self.server.allow_unauth_upstream,
+                persist_conversation=False,
+                on_frame=_on_frame,
+                cancel_event=cancel_event,
+                files=media_files,
+            )
 
         if client_disconnected:
             self.close_connection = True
@@ -2340,6 +2456,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         upstream_failed = self._upstream_failed(result) and not stop_filter.stopped
         # 若尚未提交 HTTP 200 头就失败，返回真正的 Vertex HTTP 错误码与 JSON 错误体
         if not headers_committed and upstream_failed:
+            if prep.get("session") is not None:
+                forget_continuation(str(prep.get("session_key") or ""), prep["session"])
             raise map_upstream_error_to_vertex(result)
 
         summary = result.get("summary") or {}
@@ -2509,20 +2627,22 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         canonical_model = prep["canonical_model"]
 
         if not prep["stream"]:
-            result = _upstream_stream_turn(
-                prep["prompt"],
-                state,
-                cookie_str,
-                model=prep["bg3_model"],
-                mode_id=prep["mode_id"],
-                effort=prep["effort"],
-                transport=prep["transport"],
-                feature_mode=prep["feature_mode"],
-                conversation_id=prep["conversation_id"],
-                timeout=self.server.upstream_timeout,
-                allow_unauth=self.server.allow_unauth_upstream,
-                persist_conversation=False,
-            )
+            with _materialize_media_files(prep.get("media_attachments")) as media_files:
+                result = _upstream_stream_turn(
+                    prep["prompt"],
+                    state,
+                    cookie_str,
+                    model=prep["bg3_model"],
+                    mode_id=prep["mode_id"],
+                    effort=prep["effort"],
+                    transport=prep["transport"],
+                    feature_mode=prep["feature_mode"],
+                    conversation_id=prep["conversation_id"],
+                    timeout=self.server.upstream_timeout,
+                    allow_unauth=self.server.allow_unauth_upstream,
+                    persist_conversation=False,
+                    files=media_files,
+                )
             if self._upstream_failed(result):
                 raise map_upstream_error_to_vertex(result)
 
@@ -2599,7 +2719,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         next_tool_idx = 0
         last_wire_activity = time.monotonic()
         stream_start_ts = last_wire_activity
-        last_upstream_frame_ts = last_wire_activity
+        # The Gemini Web backend owns the first-output deadline. This watchdog then measures
+        # gaps between frames without cutting off a still-valid first response.
+        last_upstream_frame_ts = None if webapi_backend.uses_webapi() else stream_start_ts
         stream_watchdog_reason = ""
         is_heavy_effort = str(prep.get("effort") or "").lower() in ("xhigh", "max")
         max_upstream_idle = 180.0 if is_heavy_effort else 120.0
@@ -2639,7 +2761,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 now = time.monotonic()
                 if not force and headers_committed and (now - last_wire_activity) < 3.0:
                     return
-                if not headers_committed and (now - stream_start_ts) < 10.0:
+                if not headers_committed:
                     return
                 try:
                     _commit_headers_and_role_locked()
@@ -2655,7 +2777,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if cancel_event.is_set() or client_disconnected:
                     break
                 now_hb = time.monotonic()
-                if (now_hb - last_upstream_frame_ts) >= max_upstream_idle:
+                if last_upstream_frame_ts is not None and (now_hb - last_upstream_frame_ts) >= max_upstream_idle:
                     stream_watchdog_reason = (
                         f"Upstream Gemini stream produced no frames for {int(now_hb - last_upstream_frame_ts)}s"
                     )
@@ -2744,22 +2866,24 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         hb_thread = threading.Thread(target=_keepalive_heartbeat, daemon=True)
         hb_thread.start()
         try:
-            result = _upstream_stream_turn(
-                prep["prompt"],
-                state,
-                cookie_str,
-                model=prep["bg3_model"],
-                mode_id=prep["mode_id"],
-                effort=prep["effort"],
-                transport=prep["transport"],
-                feature_mode=prep["feature_mode"],
-                conversation_id=prep["conversation_id"],
-                timeout=min(int(self.server.upstream_timeout or 150), 150),
-                allow_unauth=self.server.allow_unauth_upstream,
-                persist_conversation=False,
-                on_frame=_on_frame,
-                cancel_event=cancel_event,
-            )
+            with _materialize_media_files(prep.get("media_attachments")) as media_files:
+                result = _upstream_stream_turn(
+                    prep["prompt"],
+                    state,
+                    cookie_str,
+                    model=prep["bg3_model"],
+                    mode_id=prep["mode_id"],
+                    effort=prep["effort"],
+                    transport=prep["transport"],
+                    feature_mode=prep["feature_mode"],
+                    conversation_id=prep["conversation_id"],
+                    timeout=self.server.upstream_timeout,
+                    allow_unauth=self.server.allow_unauth_upstream,
+                    persist_conversation=False,
+                    on_frame=_on_frame,
+                    cancel_event=cancel_event,
+                    files=media_files,
+                )
         finally:
             stream_done.set()
             hb_thread.join(timeout=1.0)
@@ -2952,20 +3076,22 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             }
 
         if not prep["stream"]:
-            result = _upstream_stream_turn(
-                prep["prompt"],
-                state,
-                cookie_str,
-                model=prep["bg3_model"],
-                mode_id=prep["mode_id"],
-                effort=prep["effort"],
-                transport=prep["transport"],
-                feature_mode=prep["feature_mode"],
-                conversation_id=prep["conversation_id"],
-                timeout=self.server.upstream_timeout,
-                allow_unauth=self.server.allow_unauth_upstream,
-                persist_conversation=False,
-            )
+            with _materialize_media_files(prep.get("media_attachments")) as media_files:
+                result = _upstream_stream_turn(
+                    prep["prompt"],
+                    state,
+                    cookie_str,
+                    model=prep["bg3_model"],
+                    mode_id=prep["mode_id"],
+                    effort=prep["effort"],
+                    transport=prep["transport"],
+                    feature_mode=prep["feature_mode"],
+                    conversation_id=prep["conversation_id"],
+                    timeout=self.server.upstream_timeout,
+                    allow_unauth=self.server.allow_unauth_upstream,
+                    persist_conversation=False,
+                    files=media_files,
+                )
             if self._upstream_failed(result):
                 raise map_upstream_error_to_vertex(result)
             summary = result["summary"]
@@ -3134,22 +3260,24 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if stop_filter.stopped:
                     cancel_event.set()
 
-        result = _upstream_stream_turn(
-            prep["prompt"],
-            state,
-            cookie_str,
-            model=prep["bg3_model"],
-            mode_id=prep["mode_id"],
-            effort=prep["effort"],
-            transport=prep["transport"],
-            feature_mode=prep["feature_mode"],
-            conversation_id=prep["conversation_id"],
-            timeout=self.server.upstream_timeout,
-            allow_unauth=self.server.allow_unauth_upstream,
-            persist_conversation=False,
-            on_frame=_on_frame,
-            cancel_event=cancel_event,
-        )
+        with _materialize_media_files(prep.get("media_attachments")) as media_files:
+            result = _upstream_stream_turn(
+                prep["prompt"],
+                state,
+                cookie_str,
+                model=prep["bg3_model"],
+                mode_id=prep["mode_id"],
+                effort=prep["effort"],
+                transport=prep["transport"],
+                feature_mode=prep["feature_mode"],
+                conversation_id=prep["conversation_id"],
+                timeout=self.server.upstream_timeout,
+                allow_unauth=self.server.allow_unauth_upstream,
+                persist_conversation=False,
+                on_frame=_on_frame,
+                cancel_event=cancel_event,
+                files=media_files,
+            )
 
         if client_disconnected:
             self.close_connection = True
@@ -3261,20 +3389,22 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         input_toks = estimate_tokens(prep["prompt"])
 
         if not prep["stream"]:
-            result = _upstream_stream_turn(
-                prep["prompt"],
-                state,
-                cookie_str,
-                model=prep["bg3_model"],
-                mode_id=prep["mode_id"],
-                effort=prep["effort"],
-                transport=prep["transport"],
-                feature_mode=prep["feature_mode"],
-                conversation_id=prep["conversation_id"],
-                timeout=self.server.upstream_timeout,
-                allow_unauth=self.server.allow_unauth_upstream,
-                persist_conversation=False,
-            )
+            with _materialize_media_files(prep.get("media_attachments")) as media_files:
+                result = _upstream_stream_turn(
+                    prep["prompt"],
+                    state,
+                    cookie_str,
+                    model=prep["bg3_model"],
+                    mode_id=prep["mode_id"],
+                    effort=prep["effort"],
+                    transport=prep["transport"],
+                    feature_mode=prep["feature_mode"],
+                    conversation_id=prep["conversation_id"],
+                    timeout=self.server.upstream_timeout,
+                    allow_unauth=self.server.allow_unauth_upstream,
+                    persist_conversation=False,
+                    files=media_files,
+                )
             if self._upstream_failed(result):
                 raise map_upstream_error_to_vertex(result)
 
@@ -3501,22 +3631,24 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if stop_filter.stopped:
                     cancel_event.set()
 
-        result = _upstream_stream_turn(
-            prep["prompt"],
-            state,
-            cookie_str,
-            model=prep["bg3_model"],
-            mode_id=prep["mode_id"],
-            effort=prep["effort"],
-            transport=prep["transport"],
-            feature_mode=prep["feature_mode"],
-            conversation_id=prep["conversation_id"],
-            timeout=self.server.upstream_timeout,
-            allow_unauth=self.server.allow_unauth_upstream,
-            persist_conversation=False,
-            on_frame=_on_frame,
-            cancel_event=cancel_event,
-        )
+        with _materialize_media_files(prep.get("media_attachments")) as media_files:
+            result = _upstream_stream_turn(
+                prep["prompt"],
+                state,
+                cookie_str,
+                model=prep["bg3_model"],
+                mode_id=prep["mode_id"],
+                effort=prep["effort"],
+                transport=prep["transport"],
+                feature_mode=prep["feature_mode"],
+                conversation_id=prep["conversation_id"],
+                timeout=self.server.upstream_timeout,
+                allow_unauth=self.server.allow_unauth_upstream,
+                persist_conversation=False,
+                on_frame=_on_frame,
+                cancel_event=cancel_event,
+                files=media_files,
+            )
 
         if client_disconnected:
             self.close_connection = True

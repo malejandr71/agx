@@ -14,8 +14,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -1101,11 +1103,119 @@ class StreamingToolCallParser:
 
 
 # ==============================================================================
+# Multimodal attachment extraction (shared by Vertex / OpenAI / Anthropic)
+# ==============================================================================
+
+MAX_MEDIA_ATTACHMENTS = 10
+MAX_MEDIA_BYTES = 100 * 1024 * 1024
+_MIME_EXT_OVERRIDES: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/ogg": ".ogg",
+    "audio/mp4": ".m4a",
+    "application/pdf": ".pdf",
+}
+_DATA_URL_RE = re.compile(r"^data:([^;,]*)(;base64)?,(.*)$", re.S | re.I)
+
+
+def _ext_for_mime(mime: str, fallback_name: str = "") -> str:
+    if fallback_name:
+        ext = Path(fallback_name).suffix.lower()
+        if ext and len(ext) <= 8 and ext.startswith("."):
+            return ext
+    low = (mime or "").strip().lower().split(";", 1)[0]
+    if low in _MIME_EXT_OVERRIDES:
+        return _MIME_EXT_OVERRIDES[low]
+    return mimetypes.guess_extension(low) or ".bin"
+
+
+def add_media_from_base64(
+    media: list[dict[str, Any]],
+    b64_data: str,
+    *,
+    mime: str = "",
+    filename: str = "",
+) -> dict[str, Any] | None:
+    if len(media) >= MAX_MEDIA_ATTACHMENTS:
+        return None
+    raw_str = (b64_data or "").strip()
+    if not raw_str:
+        return None
+    m = _DATA_URL_RE.match(raw_str)
+    if m:
+        mime = (m.group(1) or mime).strip().lower()
+        is_b64 = bool(m.group(2))
+        payload = m.group(3)
+        try:
+            raw = base64.b64decode(re.sub(r"\s+", "", payload)) if is_b64 else payload.encode("utf-8")
+        except Exception:  # noqa: BLE001
+            return None
+    else:
+        try:
+            raw = base64.b64decode(re.sub(r"\s+", "", raw_str))
+        except Exception:  # noqa: BLE001
+            return None
+    if not raw or len(raw) > MAX_MEDIA_BYTES:
+        return None
+    ext = _ext_for_mime(mime, filename)
+    idx = len(media) + 1
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename).name) if filename else f"attachment_{idx}{ext}"
+    if not safe_name or safe_name in (".", ".."):
+        safe_name = f"attachment_{idx}{ext}"
+    if not Path(safe_name).suffix:
+        safe_name += ext
+    entry = {"mime": mime or "application/octet-stream", "data": raw, "filename": safe_name}
+    media.append(entry)
+    return entry
+
+
+def add_media_from_ref(
+    media: list[dict[str, Any]],
+    ref: str,
+    *,
+    mime: str = "",
+    filename: str = "",
+) -> dict[str, Any] | None:
+    ref = (ref or "").strip()
+    if not ref or len(media) >= MAX_MEDIA_ATTACHMENTS:
+        return None
+    if ref.startswith("data:"):
+        return add_media_from_base64(media, ref, mime=mime, filename=filename)
+    if ref.startswith("file://") or (ref.startswith("/") and not ref.startswith("//")):
+        path = Path(ref.removeprefix("file://")).expanduser()
+        if path.is_file():
+            try:
+                size = path.stat().st_size
+                if 0 < size <= MAX_MEDIA_BYTES:
+                    guessed = mime or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+                    entry = {"mime": guessed, "path": str(path), "filename": filename or path.name}
+                    media.append(entry)
+                    return entry
+            except OSError:
+                return None
+    return None
+
+
+def attached_media_placeholder(entry: dict[str, Any]) -> str:
+    return f"[Attached {entry.get('mime') or 'file'}: {entry.get('filename') or 'attachment'} (uploaded with this message)]"
+
+
+# ==============================================================================
 # OpenAI / Responses / Anthropic 消息历史 -> BG3 提示词编译器
 # ==============================================================================
 
 
-def _flatten_openai_content(content: Any) -> str:
+def _flatten_openai_content(content: Any, media: list[dict[str, Any]] | None = None) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
@@ -1121,14 +1231,42 @@ def _flatten_openai_content(content: Any) -> str:
                     parts.append(item["text"])
                 elif btype == "refusal" and isinstance(item.get("refusal"), str):
                     parts.append(item["refusal"])
-                elif btype in ("image_url", "input_image", "input_audio", "file"):
-                    raise ProtocolApiError(
-                        "openai",
-                        400,
-                        "invalid_request_error",
-                        f"Content block type '{btype}' is not supported by the local BG3 text gateway.",
+                elif btype in ("image_url", "input_image"):
+                    raw_img = item.get("image_url")
+                    url = (
+                        raw_img.get("url", "")
+                        if isinstance(raw_img, dict)
+                        else (raw_img if isinstance(raw_img, str) else str(item.get("url") or ""))
                     )
-        return "".join(parts)
+                    entry = add_media_from_ref(media, url, mime="image/png") if media is not None else None
+                    if entry is not None:
+                        parts.append(attached_media_placeholder(entry))
+                    elif isinstance(url, str) and url.startswith(("http://", "https://")):
+                        parts.append(f"[Image URL: {url}]")
+                    else:
+                        parts.append("[Earlier image attachment]")
+                elif btype == "input_audio":
+                    audio_obj = item.get("input_audio") if isinstance(item.get("input_audio"), dict) else {}
+                    fmt = str(audio_obj.get("format") or "wav").strip().lower()
+                    data = str(audio_obj.get("data") or "")
+                    entry = (
+                        add_media_from_base64(media, data, mime=f"audio/{fmt}")
+                        if media is not None and data
+                        else None
+                    )
+                    parts.append(attached_media_placeholder(entry) if entry is not None else f"[Earlier audio/{fmt} attachment]")
+                elif btype == "file":
+                    file_obj = item.get("file") if isinstance(item.get("file"), dict) else item
+                    fdata = str(file_obj.get("file_data") or file_obj.get("data") or "")
+                    fname = str(file_obj.get("filename") or "")
+                    mime = str(file_obj.get("mime_type") or file_obj.get("media_type") or "")
+                    entry = (
+                        add_media_from_base64(media, fdata, mime=mime, filename=fname)
+                        if media is not None and fdata
+                        else None
+                    )
+                    parts.append(attached_media_placeholder(entry) if entry is not None else f"[Earlier file attachment: {fname or 'file'}]")
+        return "\n".join(p for p in parts if p)
     if isinstance(content, dict) and isinstance(content.get("text"), str):
         return content["text"]
     return str(content)
@@ -1160,12 +1298,20 @@ def compile_openai_chat_to_prompt(
 
     sys_parts: list[str] = []
     turns: list[tuple[str, str]] = []
+    media_attachments: list[dict[str, Any]] = []
+    current_turn_start = 0
+    for idx in range(len(raw_msgs) - 1, -1, -1):
+        m_item = raw_msgs[idx]
+        if isinstance(m_item, dict) and str(m_item.get("role") or "").strip().lower() == "assistant":
+            current_turn_start = idx + 1
+            break
 
-    for msg in raw_msgs:
+    for idx, msg in enumerate(raw_msgs):
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role") or "user").strip().lower()
-        text = _flatten_openai_content(msg.get("content"))
+        msg_media = media_attachments if idx >= current_turn_start and role not in ("system", "developer", "assistant") else None
+        text = _flatten_openai_content(msg.get("content"), media=msg_media)
 
         if role in ("system", "developer"):
             if text.strip():
@@ -1311,6 +1457,7 @@ def compile_openai_chat_to_prompt(
         "allowed_tool_names": {t["name"] for t in tools},
         "stream": bool(body.get("stream")),
         "include_usage": include_usage,
+        "media_attachments": media_attachments,
     }
 
 
@@ -1353,12 +1500,19 @@ def compile_openai_responses_to_prompt(
                 })
             elif itype == "function_call_output":
                 out_val = item.get("output")
-                out_txt = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": str(item.get("call_id") or ""),
-                    "content": out_txt,
-                })
+                if isinstance(out_val, list):
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": str(item.get("call_id") or ""),
+                        "content": out_val,
+                    })
+                else:
+                    out_txt = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": str(item.get("call_id") or ""),
+                        "content": out_txt,
+                    })
             elif itype == "reasoning":
                 continue
             else:
@@ -1401,7 +1555,7 @@ def compile_openai_responses_to_prompt(
     )
 
 
-def _flatten_anthropic_blocks_text(blocks: Any) -> str:
+def _flatten_anthropic_blocks_text(blocks: Any, media: list[dict[str, Any]] | None = None) -> str:
     if isinstance(blocks, str):
         return blocks
     if not isinstance(blocks, list):
@@ -1416,17 +1570,28 @@ def _flatten_anthropic_blocks_text(blocks: Any) -> str:
                 out.append(blk["text"])
             elif btype in ("image", "document"):
                 src = blk.get("source") if isinstance(blk.get("source"), dict) else {}
-                media = str(src.get("media_type") or "")
-                if btype == "document" and src.get("type") == "text" and isinstance(src.get("data"), str):
+                src_type = str(src.get("type") or "").strip().lower()
+                mime = str(src.get("media_type") or ("image/png" if btype == "image" else "application/pdf"))
+                title = str(blk.get("title") or "")
+                if btype == "document" and src_type == "text" and isinstance(src.get("data"), str):
                     out.append(src["data"])
-                else:
-                    raise ProtocolApiError(
-                        "anthropic",
-                        400,
-                        "invalid_request_error",
-                        f"Binary '{btype}' ({media or 'unknown'}) content blocks are not supported by the local BG3 text gateway.",
+                elif src_type == "base64" and isinstance(src.get("data"), str):
+                    entry = (
+                        add_media_from_base64(media, src["data"], mime=mime, filename=title)
+                        if media is not None
+                        else None
                     )
-    return "".join(out)
+                    out.append(attached_media_placeholder(entry) if entry is not None else f"[Earlier {mime} attachment]")
+                elif src_type == "url" and isinstance(src.get("url"), str):
+                    entry = (
+                        add_media_from_ref(media, src["url"], mime=mime, filename=title)
+                        if media is not None
+                        else None
+                    )
+                    out.append(attached_media_placeholder(entry) if entry is not None else f"[Attached {btype} URL: {src['url']}]")
+                else:
+                    out.append(f"[Earlier {mime or btype} attachment]")
+    return "\n".join(p for p in out if p)
 
 
 def compile_anthropic_messages_to_prompt(
@@ -1463,10 +1628,19 @@ def compile_anthropic_messages_to_prompt(
         sys_parts.append(tool_directive)
 
     turns: list[tuple[str, str]] = []
-    for msg in raw_msgs:
+    media_attachments: list[dict[str, Any]] = []
+    current_turn_start = 0
+    for idx in range(len(raw_msgs) - 1, -1, -1):
+        m_item = raw_msgs[idx]
+        if isinstance(m_item, dict) and str(m_item.get("role") or "").strip().lower() == "assistant":
+            current_turn_start = idx + 1
+            break
+
+    for idx, msg in enumerate(raw_msgs):
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role") or "user").strip().lower()
+        msg_media = media_attachments if idx >= current_turn_start and role != "assistant" else None
         content = msg.get("content")
         if isinstance(content, str):
             if content:
@@ -1494,11 +1668,11 @@ def compile_anthropic_messages_to_prompt(
             elif btype == "tool_result":
                 tid = str(blk.get("tool_use_id") or "")
                 is_err = bool(blk.get("is_error"))
-                res_txt = _flatten_anthropic_blocks_text(blk.get("content"))
+                res_txt = _flatten_anthropic_blocks_text(blk.get("content"), media=msg_media)
                 err_tag = " error=true" if is_err else ""
                 segs.append(f"[Tool Result id={tid}{err_tag}]\n{res_txt}")
             elif btype in ("image", "document"):
-                doc_txt = _flatten_anthropic_blocks_text([blk])
+                doc_txt = _flatten_anthropic_blocks_text([blk], media=msg_media)
                 if doc_txt:
                     segs.append(doc_txt)
 
@@ -1557,6 +1731,7 @@ def compile_anthropic_messages_to_prompt(
         "tool_nonce": nonce,
         "allowed_tool_names": {t["name"] for t in tools},
         "stream": bool(body.get("stream")),
+        "media_attachments": media_attachments,
     }
 
 
